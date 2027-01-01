@@ -196,7 +196,8 @@ func TestRequireAuthenticationMiddleware(t *testing.T) {
 	})
 
 	app := &Application{
-		store: newMockStore(),
+		metrics: newMetrics(nil),
+		store:   newMockStore(),
 	}
 
 	handler := app.requireAuthentication(innerHandler)
@@ -223,7 +224,8 @@ func TestRequireAuthenticationMiddlewareWithUser(t *testing.T) {
 	})
 
 	app := &Application{
-		store: newMockStore(),
+		metrics: newMetrics(nil),
+		store:   newMockStore(),
 	}
 
 	handler := app.requireAuthentication(innerHandler)
@@ -246,6 +248,7 @@ func TestLoginSubmitBadCredentials(t *testing.T) {
 	sessionManager := scs.New()
 
 	app := &Application{
+		metrics:        newMetrics(nil),
 		store:          store,
 		sessionManager: sessionManager,
 	}
@@ -278,6 +281,7 @@ func TestLoginSubmitValidCredentials(t *testing.T) {
 	sessionManager := scs.New()
 
 	app := &Application{
+		metrics:        newMetrics(nil),
 		store:          store,
 		sessionManager: sessionManager,
 	}
@@ -312,6 +316,7 @@ func TestLoginFormGET(t *testing.T) {
 	}
 
 	app := &Application{
+		metrics:        newMetrics(nil),
 		store:          store,
 		sessionManager: sessionManager,
 		templateCache:  cache,
@@ -337,6 +342,7 @@ func TestLogoutSubmit(t *testing.T) {
 	sessionManager := scs.New()
 
 	app := &Application{
+		metrics:        newMetrics(nil),
 		store:          store,
 		sessionManager: sessionManager,
 	}
@@ -366,6 +372,7 @@ func TestNotebookCreateSubmitInvalidForm(t *testing.T) {
 	}
 
 	app := &Application{
+		metrics:        newMetrics(nil),
 		store:          store,
 		sessionManager: sessionManager,
 		templateCache:  cache,
@@ -396,6 +403,7 @@ func TestNotebookCreateSubmitValidForm(t *testing.T) {
 	sessionManager := scs.New()
 
 	app := &Application{
+		metrics:        newMetrics(nil),
 		store:          store,
 		sessionManager: sessionManager,
 	}
@@ -447,6 +455,7 @@ func TestNotebookViewInvalidID(t *testing.T) {
 	sessionManager := scs.New()
 
 	app := &Application{
+		metrics:        newMetrics(nil),
 		store:          store,
 		sessionManager: sessionManager,
 	}
@@ -484,6 +493,7 @@ func TestNotebookViewValidID(t *testing.T) {
 	}
 
 	app := &Application{
+		metrics:        newMetrics(nil),
 		store:          store,
 		sessionManager: sessionManager,
 		templateCache:  cache,
@@ -517,6 +527,7 @@ func TestApproveRevisionSubmit(t *testing.T) {
 	sessionManager := scs.New()
 
 	app := &Application{
+		metrics:        newMetrics(nil),
 		store:          store,
 		sessionManager: sessionManager,
 	}

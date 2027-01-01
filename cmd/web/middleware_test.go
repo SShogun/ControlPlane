@@ -77,9 +77,9 @@ func TestRateLimitLogin(t *testing.T) {
 	// Wrap our dummy handler in the rate limiter
 	handler := app.rateLimitLogin(next)
 
-	// We configured the limiter to allow a burst of 3 requests.
-	// So, the first 3 rapid-fire POST requests from the same IP should succeed.
-	for i := 0; i < 3; i++ {
+	// We configured the limiter to allow a burst of 5 requests.
+	// So, the first 5 rapid-fire POST requests from the same IP should succeed.
+	for i := 0; i < 5; i++ {
 		req := httptest.NewRequest(http.MethodPost, "/login", nil)
 		req.RemoteAddr = "192.168.1.1:12345" // Simulate the same user IP
 		rr := httptest.NewRecorder()
@@ -91,7 +91,7 @@ func TestRateLimitLogin(t *testing.T) {
 		}
 	}
 
-	// The 4th request in the same second should be blocked!
+	// The 6th request in the same minute should be blocked!
 	req := httptest.NewRequest(http.MethodPost, "/login", nil)
 	req.RemoteAddr = "192.168.1.1:12345"
 	rr := httptest.NewRecorder()
@@ -99,6 +99,6 @@ func TestRateLimitLogin(t *testing.T) {
 	handler.ServeHTTP(rr, req)
 
 	if rr.Code != http.StatusTooManyRequests {
-		t.Errorf("expected 4th request to be blocked (429 Too Many Requests), got %d", rr.Code)
+		t.Errorf("expected 6th request to be blocked (429 Too Many Requests), got %d", rr.Code)
 	}
 }

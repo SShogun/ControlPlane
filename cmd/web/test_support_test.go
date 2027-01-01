@@ -209,6 +209,8 @@ func newTestApplication(store *fakeStore, templates map[string]*template.Templat
 		store:          store,
 		sessionManager: sessionManager,
 		templateCache:  templates,
+		metrics:        newMetrics(nil),
+		pingDB:         func(context.Context) error { return nil },
 		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 }

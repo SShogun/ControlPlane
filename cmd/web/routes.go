@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"net/http"
+	"time"
 
 	storedata "github.com/SShogun/ControlPlane/internal/data"
 	"github.com/go-chi/chi/v5"
@@ -13,10 +15,19 @@ func (app *Application) routes() http.Handler {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
-	r.Use(middleware.Logger)
+	r.Use(app.metrics.instrument)
+	r.Use(app.requestLogger)
 	r.Use(middleware.Recoverer)
+	r.Use(app.securityHeaders)
 
+	r.Get("/healthz", app.healthz)
+	r.Get("/readyz", app.readyz)
+	r.Group(app.sessionRoutes)
+	return r
+}
+
+// sessionRoutes holds everything that needs to know who is asking.
+func (app *Application) sessionRoutes(r chi.Router) {
 	r.Use(app.sessionManager.LoadAndSave)
 	if !app.config.SecureCookies {
 		r.Use(func(next http.Handler) http.Handler {
@@ -40,6 +51,7 @@ func (app *Application) routes() http.Handler {
 	r.Use(csrfMiddleware)
 
 	r.Use(app.authenticate)
+	r.With(app.allowMetrics).Method(http.MethodGet, "/metrics", app.metrics.handler())
 
 	fileServer := http.FileServer(http.Dir("./ui/static/"))
 	r.Handle("/static/*", http.StripPrefix("/static", fileServer))
@@ -83,8 +95,35 @@ func (app *Application) routes() http.Handler {
 		r.Post("/notebooks/{id}/delete", app.adminNotebookDeleteSubmit)
 		r.Get("/audit", app.adminAudit)
 	})
-	return r
+}
 
+func (app *Application) healthz(w http.ResponseWriter, _ *http.Request) {
+	app.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// readyz reports whether the server can do useful work, which needs the database.
+func (app *Application) readyz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := app.pingDB(ctx); err != nil {
+		app.logger.Error("not ready", "error", err)
+		app.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+		return
+	}
+	app.writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+}
+
+// allowMetrics keeps metrics for admins in production unless they are made public on purpose.
+func (app *Application) allowMetrics(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user := contextGetUser(r.Context())
+		open := app.config.State != Production || app.config.MetricsPublic
+		if !open && (user == nil || user.Role != "admin") {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (app *Application) home(w http.ResponseWriter, r *http.Request) {

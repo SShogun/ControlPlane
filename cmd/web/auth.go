@@ -36,7 +36,7 @@ func (app *Application) loginSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	app.sessionManager.Put(r.Context(), "userID", user.ID)
 	app.sessionManager.Put(r.Context(), "flash", "You have been logged in!")
-	app.logAuditEvent(r, user.ID, "user_login", "user", user.ID)
+	app.logAuditEvent(r, user.ID, "user_login", "user", user.ID, nil)
 	http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 }
 
@@ -51,6 +51,9 @@ func (app *Application) loginForm(w http.ResponseWriter, r *http.Request) {
 }
 
 func (app *Application) logout(w http.ResponseWriter, r *http.Request) {
+	if user := contextGetUser(r.Context()); user != nil {
+		app.logAuditEvent(r, user.ID, "user_logout", "user", user.ID, nil)
+	}
 	err := app.sessionManager.Destroy(r.Context())
 	if err != nil {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)

@@ -115,7 +115,7 @@ func (app *Application) notebookView(w http.ResponseWriter, r *http.Request) {
 	viewData := app.newTemplateData(r)
 	user := contextGetUser(r.Context())
 	viewData.CurrentRevision = &revisions[0]
-	if nb.IsPublished && nb.OwnerID != user.ID && user.Role != "admin" {
+	if nb.IsPublished && !user.CanSeeLatest(nb) {
 		live, err := app.store.GetRevision(r.Context(), nb.CurrentPublishedRevisionID)
 		if err != nil || live.NotebookID != nb.ID || live.Status != "approved" {
 			http.NotFound(w, r)
@@ -331,7 +331,7 @@ func (app *Application) accessNotebook(w http.ResponseWriter, r *http.Request, i
 		app.serverError(w, err)
 		return data.Notebook{}, false
 	}
-	if err == data.ErrNotFound || u == nil || !u.CanViewNotebook(n) || edit && n.OwnerID != u.ID && u.Role != "admin" {
+	if err == data.ErrNotFound || u == nil || !u.CanViewNotebook(n) || edit && !u.CanEditNotebook(n) {
 		http.NotFound(w, r)
 		return data.Notebook{}, false
 	}

@@ -151,15 +151,6 @@ All paths start with `/api/v1`. Changes need the `X-CSRF-Token` header, with the
 | `/admin/members` | POST |
 | `/admin/audit` | GET (`event_type`, `entity_type`, `q`, `limit`, `offset`) |
 
-## Earlier design notes
-
-Written while the first version, with server-rendered pages, was being built.
-
-- [Architecture](refs/Control%20Plane%20Notebook%20Architecture.md)
-- [Reading map](refs/Control%20Plane%20Notebook%20Reading%20Map.md)
-- [Notebook and ledger APIs compared](refs/Control%20Plane%20Notebook%20vs%20Ledger%20API.md)
-- [Backend wiring, phases 0 to 5](refs/GO_BACKEND_WIRING_RECIPE_PHASE_0_TO_5.md)
-
 ## License
 
 See [LICENSE](LICENSE).

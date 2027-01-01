@@ -1,0 +1,98 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: "Inter";
+  src: url("./fonts/inter.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("./fonts/jetbrains-mono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+}
+
+@theme {
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --color-canvas: #09090b;
+  --color-card: #111114;
+  --color-raised: #1b1b1f;
+  --color-line: #27272a;
+  --color-accent: #f97316;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+  }
+  body {
+    @apply bg-canvas font-sans text-sm text-zinc-300 antialiased;
+  }
+  h1, h2, h3 {
+    @apply text-balance font-semibold text-zinc-50;
+  }
+  button, summary, select {
+    @apply cursor-pointer;
+  }
+  button:disabled {
+    @apply cursor-not-allowed opacity-50;
+  }
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-accent;
+  }
+  dialog {
+    @apply m-auto text-inherit backdrop:bg-black/70;
+  }
+}
+
+@layer components {
+  .input {
+    @apply w-full rounded-md border border-zinc-700 bg-canvas px-3 py-2 text-zinc-100 placeholder:text-zinc-500;
+  }
+  .input[aria-invalid="true"] {
+    @apply border-rose-500;
+  }
+  .link {
+    @apply text-zinc-100 underline decoration-zinc-600 underline-offset-4 hover:decoration-accent;
+  }
+  .prose {
+    @apply max-w-[72ch] text-[15px] leading-7 break-words text-zinc-300;
+  }
+  .prose :is(h1, h2, h3, h4) {
+    @apply mt-8 mb-3 text-lg text-zinc-50 first:mt-0;
+  }
+  .prose h1 {
+    @apply text-xl;
+  }
+  .prose :is(p, ul, ol, blockquote, table) {
+    @apply mb-4;
+  }
+  .prose ul {
+    @apply list-disc pl-5;
+  }
+  .prose ol {
+    @apply list-decimal pl-5;
+  }
+  .prose a {
+    @apply underline decoration-accent underline-offset-4;
+  }
+  .prose blockquote {
+    @apply border-l-2 border-zinc-600 pl-4 text-zinc-400;
+  }
+  .prose :is(th, td) {
+    @apply border border-line px-3 py-1.5 text-left;
+  }
+  .prose :not(pre) > code {
+    @apply rounded bg-raised px-1.5 py-0.5 font-mono text-[13px] text-zinc-100;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

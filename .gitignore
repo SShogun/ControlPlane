@@ -57,3 +57,9 @@ ui/ss/2.png
 ui/ss/3.png
 ui/ss/4.png
 ui/ss/5.png
+
+# Frontend: only the placeholder page is committed, never a build
+frontend/node_modules/
+!internal/webui/dist/
+internal/webui/dist/*
+!internal/webui/dist/index.html

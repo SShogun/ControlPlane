@@ -51,6 +51,8 @@ type NotebookRevision struct {
 	NotebookSlug  string    `json:"notebookSlug"`
 	TeamName      string    `json:"teamName"`
 	VersionNumber int       `json:"versionNumber"`
+	Tags          []string  `json:"tags"`
+	Message       string    `json:"message"`
 }
 
 type Tag struct {
@@ -103,6 +105,7 @@ type UserStore interface {
 	SearchNotebooks(context.Context, User, NotebookFilter) ([]Notebook, error)
 	GetNotebook(context.Context, int) (Notebook, error)
 	GetRevision(context.Context, int) (NotebookRevision, error)
+	WroteRevision(ctx context.Context, userID, revisionID int) (bool, error)
 	ListNotebookRevisions(context.Context, int) ([]NotebookRevision, error)
 	CreateDraftTx(context.Context, User, CreateDraftParams) (int, error)
 	UpdateDraftTx(context.Context, User, UpdateDraftParams) (int, error)

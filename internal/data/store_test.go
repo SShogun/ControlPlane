@@ -769,10 +769,10 @@ func testBlindFlag(t *testing.T) {
 func testResolution(t *testing.T) {
 	s := setupStore(t)
 	ctx := t.Context()
-	n := s.draft(t, "team")
+	n := s.published(t)
 	id, err := s.CreateModerationFlagTx(ctx, n.ID, s.owner, "reason")
 	requireOK(t, err)
-	if err = s.ResolveModerationFlagTx(ctx, id, s.outsider, "bad"); !errors.Is(err, ErrForbidden) {
+	if err = s.ResolveModerationFlagTx(ctx, id, s.outsider, "bad"); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
 	requireOK(t, s.ResolveModerationFlagTx(ctx, id, s.reviewer, "fixed"))

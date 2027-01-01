@@ -46,6 +46,9 @@ func TestAPIAuthorizationMatrixAndSecurity(t *testing.T) {
 		"delete rules":                              testAPIDelete,
 		"reviews stay in scope":                     testAPIReviews,
 		"nobody reviews their own work":             testAPISelfReview,
+		"an editor cannot approve their edit":       testAPIEditorReview,
+		"reviewers learn nothing about drafts":      testAPIDraftSecrecy,
+		"tags go live with their version":           testAPITags,
 		"hidden notebooks cannot be flagged":        testAPIFlags,
 		"team list depends on the role":             testAPITeams,
 		"only admins manage teams and read history": testAPIAdmin,
@@ -440,8 +443,8 @@ func testAPIReviews(s *apiServer) {
 	charlie.wantError(http.StatusForbidden, "forbidden", "GET", "/approvals", nil)
 	charlie.want(http.StatusForbidden, "POST", review+"/approve", object{})
 	rita.want(http.StatusNotFound, "GET", review, nil)
-	rita.want(http.StatusForbidden, "POST", review+"/approve", object{})
-	rita.want(http.StatusForbidden, "POST", review+"/reject", object{"note": "no"})
+	rita.want(http.StatusNotFound, "POST", review+"/approve", object{})
+	rita.want(http.StatusNotFound, "POST", review+"/reject", object{"note": "no"})
 	if queue := rita.want(http.StatusOK, "GET", "/approvals", nil)["revisions"].([]any); len(queue) != 0 {
 		s.Fatalf("another team's work is in the queue: %v", queue)
 	}
@@ -471,6 +474,52 @@ func testAPISelfReview(s *apiServer) {
 	}
 }
 
+func testAPIEditorReview(s *apiServer) {
+	charlie, alice := s.as("charlie"), s.as("alice")
+	notebook := charlie.draft("public", 0)
+	alice.want(http.StatusOK, "PUT", notebook+"/draft", object{"title": "Mine", "body": "rewritten", "tags": []string{}})
+	review := charlie.submit(notebook)
+	if alice.want(http.StatusOK, "GET", review, nil)["canApprove"] != false {
+		s.Error("the editor is offered their own work")
+	}
+	alice.wantError(http.StatusForbidden, "self_approval", "POST", review+"/approve", object{})
+	s.as("bob").want(http.StatusNoContent, "POST", review+"/approve", object{})
+}
+
+func testAPIDraftSecrecy(s *apiServer) {
+	charlie, rita := s.as("charlie"), s.as("rita")
+	draft := charlie.draft("public", 0)
+	review := fmt.Sprintf("/approvals/%v", charlie.want(http.StatusOK, "GET", draft, nil)["notebook"].(object)["latestRevisionId"])
+	rita.want(http.StatusNotFound, "GET", review, nil)
+	rita.want(http.StatusNotFound, "POST", review+"/approve", object{})
+
+	charlie.want(http.StatusCreated, "POST", draft+"/flags", object{"reason": "needs a check"})
+	if flags := rita.want(http.StatusOK, "GET", "/moderation/flags", nil)["flags"].([]any); len(flags) != 0 {
+		s.Errorf("a flag gives away the draft: %v", flags)
+	}
+
+	charlie.want(http.StatusOK, "PUT", draft+"/draft", object{"title": "Never sent", "body": "", "tags": []string{}})
+	charlie.want(http.StatusOK, "PUT", draft+"/draft", object{"title": "Sent", "body": "", "tags": []string{}})
+	charlie.submit(draft)
+	if events := fmt.Sprint(rita.want(http.StatusOK, "GET", "/dashboard", nil)["recentEvents"]); strings.Contains(events, "Never sent") {
+		s.Errorf("an event gives away an earlier title: %v", events)
+	}
+}
+
+func testAPITags(s *apiServer) {
+	charlie, diana := s.as("charlie"), s.as("diana")
+	notebook := charlie.publish("public", 0)
+	charlie.want(http.StatusCreated, "POST", notebook+"/revise", object{})
+	charlie.want(http.StatusOK, "PUT", notebook+"/draft", object{"title": "Restart guide", "body": "", "tags": []string{"upcoming"}})
+	if diana.lists("?tag=upcoming", notebook) || !diana.lists("?tag=ops", notebook) {
+		s.Error("the draft changed the live tags")
+	}
+	s.as("bob").want(http.StatusNoContent, "POST", charlie.submit(notebook)+"/approve", object{})
+	if !diana.lists("?tag=upcoming", notebook) || diana.lists("?tag=ops", notebook) {
+		s.Error("approval did not publish the tags")
+	}
+}
+
 func testAPIFlags(s *apiServer) {
 	charlie, diana, bob, rita := s.as("charlie"), s.as("diana"), s.as("bob"), s.as("rita")
 	notebook := charlie.publish("team", 1)
@@ -487,7 +536,7 @@ func testAPIFlags(s *apiServer) {
 	}
 	charlie.want(http.StatusForbidden, "GET", "/moderation/flags", nil)
 	charlie.want(http.StatusForbidden, "POST", flag, object{})
-	rita.want(http.StatusForbidden, "POST", flag, object{})
+	rita.want(http.StatusNotFound, "POST", flag, object{})
 	bob.want(http.StatusNoContent, "POST", flag, object{"resolutionNote": "updated"})
 	bob.want(http.StatusConflict, "POST", flag, object{})
 	if flags(bob, "open") != 0 || flags(bob, "resolved") != 1 {

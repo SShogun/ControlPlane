@@ -194,20 +194,25 @@ func lockNotebook(ctx context.Context, tx pgx.Tx, id int) (Notebook, error) {
 	return n, notFound(err)
 }
 
-func syncTags(ctx context.Context, tx pgx.Tx, id int, tags []string) error {
+// cleanTags also sorts, so that concurrent notebook edits lock shared tags in the same order.
+func cleanTags(tags []string) []string {
 	names := make([]string, 0, len(tags))
 	for _, raw := range tags {
 		if name := strings.ToLower(strings.TrimSpace(raw)); name != "" {
 			names = append(names, name)
 		}
 	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// syncTags makes names, which cleanTags returned, the tags that readers see and search.
+func syncTags(ctx context.Context, tx pgx.Tx, id int, names []string) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM notebook_tags nt USING tags t
 		WHERE nt.tag_id = t.id AND nt.notebook_id = $1 AND NOT(t.name = ANY($2::text[]))`, id, names); err != nil {
 		return err
 	}
-	// Lock shared tags in the same order across concurrent notebook edits.
-	slices.Sort(names)
-	for _, name := range slices.Compact(names) {
+	for _, name := range names {
 		_, err := tx.Exec(ctx, `WITH tag AS (INSERT INTO tags(name) VALUES($1)
 		ON CONFLICT(name) DO UPDATE SET name = excluded.name RETURNING id)
 		INSERT INTO notebook_tags(notebook_id, tag_id) SELECT $2, id FROM tag ON CONFLICT DO NOTHING`, name, id)
@@ -218,10 +223,10 @@ func syncTags(ctx context.Context, tx pgx.Tx, id int, tags []string) error {
 	return nil
 }
 
-func insertDraft(ctx context.Context, tx pgx.Tx, id, author int, title, body string) (int, error) {
+func insertDraft(ctx context.Context, tx pgx.Tx, id, author int, title, body string, tags []string) (int, error) {
 	var rev int
-	err := tx.QueryRow(ctx, `INSERT INTO notebook_revisions(notebook_id, author_id, title, body)
-		VALUES($1, $2, $3, $4) RETURNING id`, id, author, title, body).Scan(&rev)
+	err := tx.QueryRow(ctx, `INSERT INTO notebook_revisions(notebook_id, author_id, title, body, tags)
+		VALUES($1, $2, $3, $4, $5) RETURNING id`, id, author, title, body, tags).Scan(&rev)
 	return rev, uniqueError(err, "idx_revisions_one_wip_per_notebook", ErrActiveRevisionExists)
 }
 
@@ -229,6 +234,7 @@ func (s *PgxStore) CreateDraftTx(ctx context.Context, u User, p CreateDraftParam
 	if (p.Visibility == "team" && p.TeamID <= 0) || (p.TeamID != 0 && u.Role != "admin" && !u.HasTeam(p.TeamID)) {
 		return 0, ErrForbidden
 	}
+	tags := cleanTags(p.Tags)
 	var id int
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `INSERT INTO notebooks(owner_id, team_id, title, content, slug, visibility, is_published)
@@ -236,11 +242,11 @@ func (s *PgxStore) CreateDraftTx(ctx context.Context, u User, p CreateDraftParam
 		if err != nil {
 			return notFound(uniqueError(err, "notebooks_slug_key", ErrDuplicateSlug))
 		}
-		rev, err := insertDraft(ctx, tx, id, u.ID, p.Title, p.Body)
+		rev, err := insertDraft(ctx, tx, id, u.ID, p.Title, p.Body, tags)
 		if err != nil {
 			return err
 		}
-		if err = syncTags(ctx, tx, id, p.Tags); err != nil {
+		if err = syncTags(ctx, tx, id, tags); err != nil {
 			return err
 		}
 		return audit(ctx, tx, u.ID, "draft_created", "notebook", id, map[string]any{"title": p.Title, "revision_id": rev})
@@ -249,6 +255,7 @@ func (s *PgxStore) CreateDraftTx(ctx context.Context, u User, p CreateDraftParam
 }
 
 func (s *PgxStore) UpdateDraftTx(ctx context.Context, u User, p UpdateDraftParams) (int, error) {
+	tags := cleanTags(p.Tags)
 	var rev int
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		n, err := lockNotebook(ctx, tx, p.NotebookID)
@@ -258,9 +265,9 @@ func (s *PgxStore) UpdateDraftTx(ctx context.Context, u User, p UpdateDraftParam
 		if !u.CanEditNotebook(n) {
 			return ErrForbidden
 		}
-		err = tx.QueryRow(ctx, `UPDATE notebook_revisions SET title = $2, body = $3, updated_at = NOW()
+		err = tx.QueryRow(ctx, `UPDATE notebook_revisions SET title = $2, body = $3, tags = $4, updated_at = NOW()
 		WHERE id = (SELECT id FROM notebook_revisions WHERE notebook_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1)
-		AND status = 'draft' RETURNING id`, n.ID, p.Title, p.Body).Scan(&rev)
+		AND status = 'draft' RETURNING id`, n.ID, p.Title, p.Body, tags).Scan(&rev)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrInvalidTransition
 		}
@@ -271,9 +278,9 @@ func (s *PgxStore) UpdateDraftTx(ctx context.Context, u User, p UpdateDraftParam
 			if _, err = tx.Exec(ctx, "UPDATE notebooks SET title=$2,content=$3,updated_at=now() WHERE id=$1", n.ID, p.Title, p.Body); err != nil {
 				return err
 			}
-		}
-		if err = syncTags(ctx, tx, n.ID, p.Tags); err != nil {
-			return err
+			if err = syncTags(ctx, tx, n.ID, tags); err != nil {
+				return err
+			}
 		}
 		return audit(ctx, tx, u.ID, "draft_updated", "notebook_revision", rev, map[string]any{"title": p.Title, "notebook_id": n.ID})
 	})
@@ -297,15 +304,20 @@ func (s *PgxStore) StartNewDraftTx(ctx context.Context, id int, u User, source i
 		if active {
 			return ErrActiveRevisionExists
 		}
+		var tags []string
 		if source != 0 {
-			err = tx.QueryRow(ctx, "SELECT title,body FROM notebook_revisions WHERE notebook_id=$1 AND id=$2", id, source).Scan(&title, &body)
-			if err != nil {
-				return notFound(err)
+			err = tx.QueryRow(ctx, "SELECT title, body, tags FROM notebook_revisions WHERE notebook_id=$1 AND id=$2", id, source).Scan(&title, &body, &tags)
+		} else {
+			if title == "" && body == "" {
+				title, body = n.Title, n.Content
 			}
-		} else if title == "" && body == "" {
-			title, body = n.Title, n.Content
+			err = tx.QueryRow(ctx, `SELECT ARRAY(SELECT t.name FROM notebook_tags nt JOIN tags t ON t.id = nt.tag_id
+			WHERE nt.notebook_id = $1 ORDER BY t.name)`, id).Scan(&tags)
 		}
-		rev, err = insertDraft(ctx, tx, id, u.ID, title, body)
+		if err != nil {
+			return notFound(err)
+		}
+		rev, err = insertDraft(ctx, tx, id, u.ID, title, body, tags)
 		if err != nil {
 			return err
 		}
@@ -337,8 +349,8 @@ func (s *PgxStore) transition(ctx context.Context, id int, u User, status, note 
 			return err
 		}
 		var r NotebookRevision
-		err = tx.QueryRow(ctx, `SELECT author_id, status, title, body FROM notebook_revisions
-		WHERE id = $1 AND notebook_id = $2 FOR UPDATE`, id, n.ID).Scan(&r.AuthorID, &r.Status, &r.Title, &r.Body)
+		err = tx.QueryRow(ctx, `SELECT status, title, body, tags FROM notebook_revisions
+		WHERE id = $1 AND notebook_id = $2 FOR UPDATE`, id, n.ID).Scan(&r.Status, &r.Title, &r.Body, &r.Tags)
 		if err != nil {
 			return notFound(err)
 		}
@@ -350,16 +362,23 @@ func (s *PgxStore) transition(ctx context.Context, id int, u User, status, note 
 			if r.Status != "draft" {
 				return ErrInvalidTransition
 			}
+			if _, err = tx.Exec(ctx, "UPDATE notebook_revisions SET message = $2 WHERE id = $1", id, note); err != nil {
+				return err
+			}
 			details["message"] = note
 		} else {
-			if r.Status != "submitted" {
-				return ErrInvalidTransition
+			wrote, err := wroteRevision(ctx, tx, u.ID, id)
+			if err != nil {
+				return err
 			}
-			if r.AuthorID == u.ID {
+			if wrote {
 				return ErrSelfApproval
 			}
 			if !u.CanReviewTeam(n.TeamID, n.Visibility) {
 				return ErrForbidden
+			}
+			if r.Status != "submitted" {
+				return ErrInvalidTransition
 			}
 			if err = recordDecision(ctx, tx, n.ID, id, u.ID, status, note, r); err != nil {
 				return err
@@ -378,6 +397,9 @@ func recordDecision(ctx context.Context, tx pgx.Tx, notebookID, id, reviewer int
 		_, err := tx.Exec(ctx, `UPDATE notebooks SET title = $2, content = $3, is_published = true,
 		current_published_revision_id = $4, updated_at = NOW() WHERE id = $1`, notebookID, r.Title, r.Body, id)
 		if err != nil {
+			return err
+		}
+		if err = syncTags(ctx, tx, notebookID, r.Tags); err != nil {
 			return err
 		}
 	}

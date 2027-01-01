@@ -20,8 +20,9 @@ func viewerArgs(u User) []any {
 	return []any{u.Role == "admin", u.TeamIDs(), u.ID, u.Role == "reviewer", u.reviewTeams()}
 }
 
-const reviewableSQL = `($1 OR (n.visibility = 'public' AND $2) OR
-		(n.visibility = 'team' AND n.team_id = ANY($3::bigint[])))`
+// reviewableSQL is work this viewer both sees and may judge. It takes viewerArgs.
+const reviewableSQL = visibleSQL + ` AND ($1 OR (n.visibility = 'public' AND $4) OR
+		(n.visibility = 'team' AND n.team_id = ANY($5::bigint[])))`
 
 func (u User) reviewTeams() []int {
 	var ids []int
@@ -80,7 +81,7 @@ func (s *PgxStore) SearchNotebooks(ctx context.Context, u User, f NotebookFilter
 const revisionSQL = `SELECT nr.id, nr.notebook_id, nr.author_id, nr.title, nr.body, nr.status,
 		COALESCE(a.note, ''), nr.created_at, nr.updated_at, u.email, COALESCE(a.email, ''), n.title,
 		COALESCE(n.slug, ''), COALESCE(t.name, ''),
-		(SELECT COUNT(*) FROM notebook_revisions r WHERE r.notebook_id = n.id AND (r.created_at, r.id)<=(nr.created_at, nr.id))
+		(SELECT COUNT(*) FROM notebook_revisions r WHERE r.notebook_id = n.id AND (r.created_at, r.id)<=(nr.created_at, nr.id)), nr.tags, nr.message
 		FROM notebook_revisions nr JOIN notebooks n ON n.id = nr.notebook_id
 		JOIN users u ON u.id = nr.author_id LEFT JOIN teams t ON t.id = n.team_id
 		LEFT JOIN LATERAL (SELECT ap.note, reviewer.email FROM approvals ap
@@ -97,10 +98,25 @@ func (s *PgxStore) GetRevision(ctx context.Context, id int) (NotebookRevision, e
 	return r, notFound(err)
 }
 
+// WroteRevision also covers someone who edited a draft that another person started.
+func (s *PgxStore) WroteRevision(ctx context.Context, userID, revisionID int) (bool, error) {
+	return wroteRevision(ctx, s.DB, userID, revisionID)
+}
+
+func wroteRevision(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, userID, revisionID int) (bool, error) {
+	var wrote bool
+	err := db.QueryRow(ctx, `SELECT EXISTS (SELECT FROM notebook_revisions WHERE id = $1 AND author_id = $2) OR
+		EXISTS (SELECT FROM audit_events WHERE entity_type = 'notebook_revision' AND entity_id = $1
+		AND actor_id = $2 AND event_type = 'draft_updated')`, revisionID, userID).Scan(&wrote)
+	return wrote, err
+}
+
 func (s *PgxStore) ListNotebookRevisions(ctx context.Context, id int) ([]NotebookRevision, error) {
 	return queryRows[NotebookRevision](ctx, s.DB, revisionSQL+" WHERE n.id=$1"+revisionOrder, id)
 }
 
 func (s *PgxStore) ListSubmittedRevisions(ctx context.Context, u User) ([]NotebookRevision, error) {
-	return queryRows[NotebookRevision](ctx, s.DB, revisionSQL+" WHERE nr.status='submitted' AND "+reviewableSQL+revisionOrder, u.Role == "admin", u.Role == "reviewer", u.reviewTeams())
+	return queryRows[NotebookRevision](ctx, s.DB, revisionSQL+" WHERE nr.status='submitted' AND "+reviewableSQL+revisionOrder, viewerArgs(u)...)
 }

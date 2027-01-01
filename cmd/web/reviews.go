@@ -35,22 +35,31 @@ func (app *Application) getApprovals(w http.ResponseWriter, r *http.Request) err
 	return nil
 }
 
-func (app *Application) getApproval(w http.ResponseWriter, r *http.Request) error {
-	user := *contextGetUser(r.Context())
+// reviewable answers 404 for a revision outside the reviewer's scope and for someone else's draft.
+func (app *Application) reviewable(r *http.Request) (*data.NotebookRevision, data.Notebook, error) {
 	id, err := pathID(r, "revisionId")
 	if err != nil {
-		return err
+		return nil, data.Notebook{}, err
 	}
 	revision, err := app.revision(r, id)
 	if err != nil {
-		return err
+		return nil, data.Notebook{}, err
 	}
 	notebook, err := app.store.GetNotebook(r.Context(), revision.NotebookID)
 	if err != nil {
-		return err
+		return nil, data.Notebook{}, err
 	}
-	if !user.CanReviewTeam(notebook.TeamID, notebook.Visibility) {
-		return data.ErrNotFound
+	user := contextGetUser(r.Context())
+	if !user.CanReviewTeam(notebook.TeamID, notebook.Visibility) || (revision.Status == "draft" && !user.CanEditNotebook(notebook)) {
+		return nil, data.Notebook{}, data.ErrNotFound
+	}
+	return revision, notebook, nil
+}
+
+func (app *Application) getApproval(w http.ResponseWriter, r *http.Request) error {
+	revision, notebook, err := app.reviewable(r)
+	if err != nil {
+		return err
 	}
 	if revision.Status != "submitted" {
 		return data.ErrInvalidTransition
@@ -61,8 +70,12 @@ func (app *Application) getApproval(w http.ResponseWriter, r *http.Request) erro
 			return err
 		}
 	}
+	wrote, err := app.store.WroteRevision(r.Context(), contextGetUser(r.Context()).ID, revision.ID)
+	if err != nil {
+		return err
+	}
 	app.writeJSON(w, http.StatusOK, map[string]any{
-		"revision": revision, "publishedRevision": published, "canApprove": revision.AuthorID != user.ID,
+		"revision": revision, "publishedRevision": published, "canApprove": !wrote,
 	})
 	return nil
 }
@@ -78,7 +91,7 @@ func (app *Application) rejectRevision(w http.ResponseWriter, r *http.Request) e
 type decision func(ctx context.Context, revisionID int, reviewer data.User, note string) error
 
 func (app *Application) decide(w http.ResponseWriter, r *http.Request, event string, noteRequired bool, record decision) error {
-	id, err := pathID(r, "revisionId")
+	revision, _, err := app.reviewable(r)
 	if err != nil {
 		return err
 	}
@@ -86,7 +99,7 @@ func (app *Application) decide(w http.ResponseWriter, r *http.Request, event str
 	if err != nil {
 		return err
 	}
-	if err := record(r.Context(), id, *contextGetUser(r.Context()), note); err != nil {
+	if err := record(r.Context(), revision.ID, *contextGetUser(r.Context()), note); err != nil {
 		return err
 	}
 	app.countEvent(event)

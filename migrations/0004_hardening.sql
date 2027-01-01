@@ -1,19 +1,30 @@
 ALTER TABLE notebooks ADD COLUMN IF NOT EXISTS owner_id BIGINT REFERENCES users(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_notebooks_owner_id ON notebooks (owner_id);
 
-UPDATE notebooks n SET owner_id = (
-    SELECT author_id FROM notebook_revisions WHERE notebook_id = n.id
-    ORDER BY created_at ASC, id ASC LIMIT 1
-) WHERE n.owner_id IS NULL;
-
-UPDATE notebooks n SET team_id = (
-    SELECT team_id FROM memberships WHERE user_id = n.owner_id
+-- The first author owns an old notebook, and it joins that author's first team. Notebooks with an owner may have no team.
+UPDATE notebooks n SET owner_id = first.author_id, team_id = COALESCE(n.team_id, (
+    SELECT team_id FROM memberships WHERE user_id = first.author_id
     ORDER BY created_at ASC, team_id ASC LIMIT 1
-) WHERE n.team_id IS NULL AND n.owner_id IS NOT NULL;
+)) FROM (
+    SELECT DISTINCT ON (notebook_id) notebook_id, author_id FROM notebook_revisions
+    ORDER BY notebook_id, created_at ASC, id ASC
+) first WHERE first.notebook_id = n.id AND n.owner_id IS NULL;
 
 ALTER TABLE moderation_flags
     ADD COLUMN IF NOT EXISTS resolution_note TEXT,
     ADD COLUMN IF NOT EXISTS resolved_by BIGINT REFERENCES users(id) ON DELETE SET NULL;
+
+-- Tags belong to a version, like its text, so a draft cannot change what readers of the live version see.
+ALTER TABLE notebook_revisions ADD COLUMN IF NOT EXISTS message TEXT NOT NULL DEFAULT '';
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'notebook_revisions'::regclass AND attname = 'tags' AND NOT attisdropped) THEN
+        ALTER TABLE notebook_revisions ADD COLUMN tags TEXT[] NOT NULL DEFAULT '{}';
+        UPDATE notebook_revisions r SET tags = ARRAY(
+            SELECT t.name FROM notebook_tags nt JOIN tags t ON t.id = nt.tag_id WHERE nt.notebook_id = r.notebook_id ORDER BY t.name
+        );
+    END IF;
+END $$;
 
 UPDATE notebooks SET visibility = 'private' WHERE visibility ~ '^[[:space:]]*$';
 

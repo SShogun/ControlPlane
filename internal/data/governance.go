@@ -31,9 +31,9 @@ func (s *PgxStore) ListModerationFlags(ctx context.Context, u User, status strin
 		n.title, COALESCE(n.slug, ''), COALESCE(m.email, ''), COALESCE(r.email, ''), COALESCE(f.resolution_note, ''), COALESCE(f.resolved_by, 0)
 		FROM moderation_flags f JOIN notebooks n ON n.id = f.notebook_id
 		LEFT JOIN users m ON m.id = f.moderator_id LEFT JOIN users r ON r.id = f.resolved_by
-		WHERE ` + reviewableSQL + ` AND ($4 = 'all' OR ($4 = 'open' AND f.resolved_at IS NULL) OR ($4 = 'resolved' AND f.resolved_at IS NOT NULL))
+		WHERE ` + reviewableSQL + ` AND ($6 = 'all' OR ($6 = 'open' AND f.resolved_at IS NULL) OR ($6 = 'resolved' AND f.resolved_at IS NOT NULL))
 		ORDER BY f.created_at DESC, f.id DESC`
-	return queryRows[ModerationFlag](ctx, s.DB, sql, u.Role == "admin", u.Role == "reviewer", u.reviewTeams(), status)
+	return queryRows[ModerationFlag](ctx, s.DB, sql, append(viewerArgs(u), status)...)
 }
 
 func (s *PgxStore) ResolveModerationFlagTx(ctx context.Context, id int, u User, note string) error {
@@ -45,6 +45,9 @@ func (s *PgxStore) ResolveModerationFlagTx(ctx context.Context, id int, u User, 
 		n, err := lockNotebook(ctx, tx, notebookID)
 		if err != nil {
 			return err
+		}
+		if !u.CanViewNotebook(n) {
+			return ErrNotFound
 		}
 		if !u.CanReviewTeam(n.TeamID, n.Visibility) {
 			return ErrForbidden
@@ -104,7 +107,7 @@ func (s *PgxStore) GetDashboardSummary(ctx context.Context, u User) (DashboardSu
 		WHEN 'notebook' THEN ae.entity_id
 		WHEN 'notebook_revision' THEN (SELECT notebook_id FROM notebook_revisions WHERE id = ae.entity_id)
 		WHEN 'moderation_flag' THEN (SELECT notebook_id FROM moderation_flags WHERE id = ae.entity_id) END
-		WHERE `+visibleSQL+` AND ($1 OR n.owner_id = $3 OR ae.actor_id = $3 OR ae.event_type = 'revision_approved' OR `+
-		submittedToViewerSQL+")"+eventOrder+" LIMIT 6", args...)
+		WHERE `+visibleSQL+` AND ($1 OR n.owner_id = $3 OR ae.actor_id = $3 OR ae.event_type = 'revision_approved' OR
+		(ae.event_type IN ('revision_submitted', 'revision_rejected') AND `+submittedToViewerSQL+"))"+eventOrder+" LIMIT 6", args...)
 	return d, err
 }

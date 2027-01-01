@@ -2,6 +2,7 @@ package data
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -9,7 +10,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -28,7 +28,9 @@ func TestCreateDraft(t *testing.T) {
 		Slug:       "test-notebook",
 		Body:       "This is a test content",
 	}
-	id, err := store.CreateDraft(ctx, params)
+	authorID, err := store.CreateUser(ctx, CreateUserParams{Email: "draft@example.com", PasswordHash: []byte("hash")})
+	requireOK(t, err)
+	id, err := store.CreateDraftTx(ctx, User{ID: authorID}, params)
 	if err != nil {
 		t.Fatalf("failed to create draft: %v", err)
 	}
@@ -178,7 +180,7 @@ func TestUpdateDraftEditsExistingDraft(t *testing.T) {
 	store := &PgxStore{DB: testPool}
 	_, err := testPool.Exec(ctx, `
 		INSERT INTO users (email, password_hash) VALUES ('author@example.com', 'hash');
-		INSERT INTO notebooks (title, content, slug) VALUES ('Old', 'Original', 'edit');
+		INSERT INTO notebooks (title, content, slug,owner_id) VALUES ('Old', 'Original', 'edit',1);
 		INSERT INTO notebook_revisions (notebook_id, author_id, title, body)
 		VALUES (1, 1, 'Old', 'Original')`)
 	if err != nil {
@@ -186,7 +188,7 @@ func TestUpdateDraftEditsExistingDraft(t *testing.T) {
 	}
 
 	edit := UpdateDraftParams{NotebookID: 1, AuthorID: 1, Title: "Edited", Body: "Updated"}
-	id, err := store.UpdateDraft(ctx, edit)
+	id, err := store.UpdateDraftTx(ctx, User{ID: edit.AuthorID}, edit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +199,7 @@ func TestUpdateDraftEditsExistingDraft(t *testing.T) {
 		t.Fatal(err)
 	}
 	edit.Title, edit.Body = "Late", "Stale"
-	if _, err := store.UpdateDraft(ctx, edit); err == nil {
+	if _, err := store.UpdateDraftTx(ctx, User{ID: edit.AuthorID}, edit); err == nil {
 		t.Fatal("edited an already submitted draft")
 	}
 
@@ -269,7 +271,7 @@ func TestMigration0004LegacyEdgeCases(t *testing.T) {
 	}
 	largeBody := b.String()
 	store := &PgxStore{DB: testPool}
-	id, err := store.CreateDraft(ctx, CreateDraftParams{
+	id, err := store.CreateDraftTx(ctx, User{ID: 1}, CreateDraftParams{
 		Title:      "Large Runbook",
 		Slug:       "large-runbook",
 		Visibility: "private",
@@ -320,21 +322,21 @@ func TestPgxStoreUpdateDraftEdgeCases(t *testing.T) {
 	}
 
 	// Sequential edits update the same draft revision row in place.
-	gotID, err := store.UpdateDraft(ctx, UpdateDraftParams{NotebookID: notebookID, AuthorID: authorID, Title: "v2", Body: "body2"})
+	gotID, err := store.UpdateDraftTx(ctx, User{ID: authorID}, UpdateDraftParams{NotebookID: notebookID, Title: "v2", Body: "body2"})
 	if err != nil || gotID != rev1 {
 		t.Fatalf("first edit: got rev %d, err %v; want %d, nil", gotID, err, rev1)
 	}
-	gotID, err = store.UpdateDraft(ctx, UpdateDraftParams{NotebookID: notebookID, AuthorID: authorID, Title: "v3", Body: "body3"})
+	gotID, err = store.UpdateDraftTx(ctx, User{ID: authorID}, UpdateDraftParams{NotebookID: notebookID, Title: "v3", Body: "body3"})
 	if err != nil || gotID != rev1 {
 		t.Fatalf("second edit: got rev %d, err %v; want %d, nil", gotID, err, rev1)
 	}
 
 	// Wrong author and missing notebook must fail and roll back any notebook edit.
-	if _, err := store.UpdateDraft(ctx, UpdateDraftParams{NotebookID: notebookID, AuthorID: otherID, Title: "hijack", Body: "bad"}); !errors.Is(err, pgx.ErrNoRows) {
-		t.Fatalf("wrong author edit: got err %v, want pgx.ErrNoRows", err)
+	if _, err := store.UpdateDraftTx(ctx, User{ID: otherID}, UpdateDraftParams{NotebookID: notebookID, Title: "hijack", Body: "bad"}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("wrong author edit: got err %v, want ErrForbidden", err)
 	}
-	if _, err := store.UpdateDraft(ctx, UpdateDraftParams{NotebookID: 9999, AuthorID: authorID, Title: "ghost", Body: "bad"}); !errors.Is(err, pgx.ErrNoRows) {
-		t.Fatalf("missing notebook edit: got err %v, want pgx.ErrNoRows", err)
+	if _, err := store.UpdateDraftTx(ctx, User{ID: authorID}, UpdateDraftParams{NotebookID: 9999, Title: "ghost", Body: "bad"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing notebook edit: got err %v, want ErrNotFound", err)
 	}
 	var synced bool
 	if err := testPool.QueryRow(ctx, `SELECT count(*) = 1 AND bool_and(n.title = 'v3' AND n.content = 'body3' AND r.title = 'v3' AND r.body = 'body3')
@@ -350,7 +352,7 @@ func TestPgxStoreUpdateDraftEdgeCases(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			_, errs[idx] = store.UpdateDraft(ctx, UpdateDraftParams{NotebookID: notebookID, AuthorID: authorID, Title: titles[idx], Body: titles[idx]})
+			_, errs[idx] = store.UpdateDraftTx(ctx, User{ID: authorID}, UpdateDraftParams{NotebookID: notebookID, Title: titles[idx], Body: titles[idx]})
 		}(i)
 	}
 	wg.Wait()
@@ -363,10 +365,10 @@ func TestPgxStoreUpdateDraftEdgeCases(t *testing.T) {
 	}
 
 	// Full approve -> new draft -> edit -> reject -> new draft -> edit lifecycle.
-	if err := store.UpdateRevisionStatus(ctx, UpdateRevisionStatusParams{ID: rev1, Status: "submitted"}); err != nil {
+	if err := store.SubmitRevisionTx(ctx, rev1, User{ID: authorID}, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ApproveRevisionTx(ctx, rev1, notebookID, otherID, "approved"); err != nil {
+	if err := store.ApproveRevisionTx(ctx, rev1, User{ID: otherID, Role: "admin"}, "approved"); err != nil {
 		t.Fatal(err)
 	}
 	rev2, err := store.CreateNotebookRevision(ctx, CreateNotebookRevisionParams{
@@ -379,13 +381,13 @@ func TestPgxStoreUpdateDraftEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotID, err = store.UpdateDraft(ctx, UpdateDraftParams{NotebookID: notebookID, AuthorID: authorID, Title: "v4-edit", Body: "body4-edit"}); err != nil || gotID != rev2 {
+	if gotID, err = store.UpdateDraftTx(ctx, User{ID: authorID}, UpdateDraftParams{NotebookID: notebookID, Title: "v4-edit", Body: "body4-edit"}); err != nil || gotID != rev2 {
 		t.Fatalf("edit after approval: got rev %d, err %v; want %d, nil", gotID, err, rev2)
 	}
-	if err := store.UpdateRevisionStatus(ctx, UpdateRevisionStatusParams{ID: rev2, Status: "submitted"}); err != nil {
+	if err := store.SubmitRevisionTx(ctx, rev2, User{ID: authorID}, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RejectRevisionTx(ctx, rev2, otherID, "needs work"); err != nil {
+	if err := store.RejectRevisionTx(ctx, rev2, User{ID: otherID, Role: "admin"}, "needs work"); err != nil {
 		t.Fatal(err)
 	}
 	rev3, err := store.CreateNotebookRevision(ctx, CreateNotebookRevisionParams{
@@ -398,7 +400,7 @@ func TestPgxStoreUpdateDraftEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotID, err = store.UpdateDraft(ctx, UpdateDraftParams{NotebookID: notebookID, AuthorID: authorID, Title: "v5-edit", Body: "body5-edit"}); err != nil || gotID != rev3 {
+	if gotID, err = store.UpdateDraftTx(ctx, User{ID: authorID}, UpdateDraftParams{NotebookID: notebookID, Title: "v5-edit", Body: "body5-edit"}); err != nil || gotID != rev3 {
 		t.Fatalf("edit after rejection: got rev %d, err %v; want %d, nil", gotID, err, rev3)
 	}
 	var historyOK bool
@@ -472,17 +474,17 @@ func TestPgxStoreSchemaConstraints(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, editErr = store.UpdateDraft(ctx, UpdateDraftParams{NotebookID: nbID, AuthorID: userID, Title: "edited", Body: "edited"})
+		_, editErr = store.UpdateDraftTx(ctx, User{ID: userID}, UpdateDraftParams{NotebookID: nbID, Title: "edited", Body: "edited"})
 	}()
 	go func() {
 		defer wg.Done()
-		submitErr = store.UpdateRevisionStatus(ctx, UpdateRevisionStatusParams{ID: rev2, Status: "submitted"})
+		submitErr = store.SubmitRevisionTx(ctx, rev2, User{ID: userID}, "")
 	}()
 	wg.Wait()
 	if submitErr != nil {
 		t.Fatalf("submit failed: %v", submitErr)
 	}
-	if editErr != nil && !errors.Is(editErr, pgx.ErrNoRows) {
+	if editErr != nil && !errors.Is(editErr, ErrInvalidTransition) {
 		t.Fatalf("unexpected edit error: %v", editErr)
 	}
 	var consistent bool
@@ -490,5 +492,354 @@ func TestPgxStoreSchemaConstraints(t *testing.T) {
 		AND (($2::bool AND r.title = 'edited') OR (NOT $2::bool AND r.title = 'Good'))
 		FROM notebooks n JOIN notebook_revisions r ON r.notebook_id = n.id WHERE r.id = $1`, rev2, editErr == nil).Scan(&consistent); err != nil || !consistent {
 		t.Fatalf("inconsistent state after edit/submit race (editErr=%v): %v (err %v)", editErr, consistent, err)
+	}
+}
+
+func TestStoreSecurityAndDurability(t *testing.T) {
+	defer teardownTestDB(t, testPool)
+	t.Run("onboarded user appears on team", testOnboarding)
+	t.Run("audit failure rolls back submission", testAuditRollback)
+	t.Run("duplicate slug rejected", testDuplicateSlug)
+	t.Run("duplicate email preserves password", testDuplicateEmail)
+	t.Run("list and full text search respect visibility", testVisibility)
+	t.Run("search treats wildcards literally", testSearchWildcards)
+	t.Run("team draft requires membership", testTeamDraft)
+	t.Run("draft cannot overwrite live content", testLiveContent)
+	t.Run("editing replaces tags", testTagRemoval)
+	t.Run("one active revision per notebook", testActiveRevision)
+	t.Run("source must belong to notebook", testDraftSource)
+	t.Run("only submitted revisions can be reviewed", testReviewState)
+	t.Run("authors cannot approve themselves", testSelfApproval)
+	t.Run("reviewers cannot act across teams", testReviewScope)
+	t.Run("concurrent decisions serialize", testConcurrentDecision)
+	t.Run("filtered audit preserves special characters", testAuditJSON)
+	t.Run("unseen notebook cannot be flagged", testBlindFlag)
+	t.Run("only scoped reviewers resolve flags once", testResolution)
+	t.Run("dashboard excludes hidden events", testDashboard)
+	t.Run("deleting WIP preserves live revision", testDeleteWIP)
+}
+
+type storeFixture struct {
+	*PgxStore
+	owner, reviewer, outsider, admin User
+}
+
+func setupStore(t *testing.T) storeFixture {
+	t.Helper()
+	teardownTestDB(t, testPool)
+	_, err := testPool.Exec(t.Context(), `
+ INSERT INTO teams(name) VALUES('Engineering'),('Operations');
+ INSERT INTO users(email,password_hash) VALUES ('owner@example.com','original'),('review@example.com','x'),('other@example.com','x'),('admin@example.com','x');
+ INSERT INTO memberships(user_id,team_id,role) VALUES (1,1,'member'),(2,1,'reviewer'),(3,2,'reviewer'),(4,2,'admin'),(4,1,'member');`)
+	requireOK(t, err)
+	s := &PgxStore{DB: testPool}
+	user := func(id int) User { u, err := s.GetUser(t.Context(), id); requireOK(t, err); return u }
+	return storeFixture{s, user(1), user(2), user(3), user(4)}
+}
+
+func requireOK(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (s storeFixture) draft(t *testing.T, visibility string) Notebook {
+	t.Helper()
+	id, err := s.CreateDraftTx(t.Context(), s.owner, CreateDraftParams{Title: "Beacon", Slug: visibility, Body: "Restoring replicas", Visibility: visibility, TeamID: 1, Tags: []string{" Ops ", "cache"}})
+	requireOK(t, err)
+	n, err := s.GetNotebook(t.Context(), id)
+	requireOK(t, err)
+	return n
+}
+
+func (s storeFixture) submitted(t *testing.T) Notebook {
+	t.Helper()
+	n := s.draft(t, "team")
+	requireOK(t, s.SubmitRevisionTx(t.Context(), n.LatestRevisionID, s.owner, "review"))
+	return n
+}
+
+func (s storeFixture) published(t *testing.T) Notebook {
+	t.Helper()
+	n := s.submitted(t)
+	requireOK(t, s.ApproveRevisionTx(t.Context(), n.LatestRevisionID, s.reviewer, "approved"))
+	return n
+}
+
+func testDuplicateEmail(t *testing.T) {
+	s := setupStore(t)
+	ctx := t.Context()
+	p := CreateUserParams{Email: s.owner.Email, PasswordHash: []byte("replacement")}
+	_, err := s.OnboardMemberTx(ctx, s.admin, p, 2, "admin")
+	if !errors.Is(err, ErrDuplicateEmail) {
+		t.Fatalf("duplicate email: %v", err)
+	}
+	u, err := s.GetUserByEmail(ctx, p.Email)
+	requireOK(t, err)
+	if string(u.PasswordHash) != "original" || u.HasTeam(2) {
+		t.Fatal("duplicate changed account")
+	}
+}
+
+func testVisibility(t *testing.T) {
+	s := setupStore(t)
+	for _, v := range []string{"public", "team", "private"} {
+		s.draft(t, v)
+	}
+	for _, tc := range []struct {
+		u     User
+		count int
+	}{{s.owner, 3}, {s.admin, 3}, {s.reviewer, 2}, {s.outsider, 1}} {
+		for _, q := range []string{"", "restore"} {
+			search := s.ListNotebooks
+			if q != "" {
+				search = s.SearchNotebooks
+			}
+			list, err := search(t.Context(), tc.u, NotebookFilter{Query: q})
+			requireOK(t, err)
+			if len(list) != tc.count {
+				t.Fatalf("%s query %q: got %d want %d", tc.u.Email, q, len(list), tc.count)
+			}
+			for _, n := range list {
+				if !tc.u.CanViewNotebook(n) {
+					t.Fatalf("exposed %s to %s", n.Visibility, tc.u.Email)
+				}
+			}
+		}
+	}
+}
+
+func testSearchWildcards(t *testing.T) {
+	s := setupStore(t)
+	s.draft(t, "public")
+	for q, want := range map[string]int{"%": 0, "_": 0, "ach": 1, "ubl": 1} {
+		list, err := s.SearchNotebooks(t.Context(), s.owner, NotebookFilter{Query: q, Tag: "ops", TeamID: 1, Visibility: "public", Status: "draft"})
+		requireOK(t, err)
+		if len(list) != want {
+			t.Errorf("%q returned %d", q, len(list))
+		}
+	}
+}
+
+func testTeamDraft(t *testing.T) {
+	s := setupStore(t)
+	_, err := s.CreateDraftTx(t.Context(), s.outsider, CreateDraftParams{TeamID: 1, Visibility: "team"})
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatal(err)
+	}
+}
+
+func testLiveContent(t *testing.T) {
+	s := setupStore(t)
+	ctx := t.Context()
+	n := s.published(t)
+	id, err := s.StartNewDraftTx(ctx, n.ID, s.owner, n.LatestRevisionID, "", "")
+	requireOK(t, err)
+	r, err := s.GetRevision(ctx, id)
+	requireOK(t, err)
+	if r.VersionNumber != 2 || r.Body != n.Content {
+		t.Fatal("source copy failed")
+	}
+	_, err = s.UpdateDraftTx(ctx, s.owner, UpdateDraftParams{NotebookID: n.ID, Title: "new", Body: "secret"})
+	requireOK(t, err)
+	live, err := s.GetNotebook(ctx, n.ID)
+	requireOK(t, err)
+	if !live.IsPublished || live.Title != n.Title || live.Content != n.Content || live.CurrentPublishedRevisionID != n.LatestRevisionID {
+		t.Fatal("published content changed")
+	}
+}
+
+func testTagRemoval(t *testing.T) {
+	s := setupStore(t)
+	n := s.draft(t, "team")
+	_, err := s.UpdateDraftTx(t.Context(), s.owner, UpdateDraftParams{NotebookID: n.ID, Title: n.Title, Body: n.Content, Tags: []string{" OPS ", "ops"}})
+	requireOK(t, err)
+	got, err := s.GetNotebook(t.Context(), n.ID)
+	requireOK(t, err)
+	if len(got.Tags) != 1 || got.Tags[0].Name != "ops" {
+		t.Fatal(got.Tags)
+	}
+}
+
+func testActiveRevision(t *testing.T) {
+	s := setupStore(t)
+	n := s.submitted(t)
+	_, err := s.StartNewDraftTx(t.Context(), n.ID, s.owner, 0, "new", "body")
+	if !errors.Is(err, ErrActiveRevisionExists) {
+		t.Fatal(err)
+	}
+}
+
+func testDraftSource(t *testing.T) {
+	s := setupStore(t)
+	n := s.published(t)
+	other := s.draft(t, "private")
+	_, err := s.StartNewDraftTx(t.Context(), n.ID, s.owner, other.LatestRevisionID, "", "")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+}
+
+func testReviewState(t *testing.T) {
+	s := setupStore(t)
+	n := s.draft(t, "team")
+	for _, err := range []error{s.ApproveRevisionTx(t.Context(), n.LatestRevisionID, s.reviewer, ""), s.RejectRevisionTx(t.Context(), n.LatestRevisionID, s.reviewer, "")} {
+		if !errors.Is(err, ErrInvalidTransition) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func testSelfApproval(t *testing.T) {
+	s := setupStore(t)
+	n := s.submitted(t)
+	if err := s.ApproveRevisionTx(t.Context(), n.LatestRevisionID, s.owner, ""); !errors.Is(err, ErrSelfApproval) {
+		t.Fatal(err)
+	}
+}
+
+func testReviewScope(t *testing.T) {
+	s := setupStore(t)
+	n := s.submitted(t)
+	queue, err := s.ListSubmittedRevisions(t.Context(), s.outsider)
+	requireOK(t, err)
+	if len(queue) != 0 {
+		t.Fatal("team submission exposed")
+	}
+	if err = s.RejectRevisionTx(t.Context(), n.LatestRevisionID, s.outsider, ""); !errors.Is(err, ErrForbidden) {
+		t.Fatal(err)
+	}
+}
+
+func testConcurrentDecision(t *testing.T) {
+	s := setupStore(t)
+	n := s.submitted(t)
+	ctx := t.Context()
+	results := make(chan error, 2)
+	go func() { results <- s.ApproveRevisionTx(ctx, n.LatestRevisionID, s.reviewer, "yes") }()
+	go func() { results <- s.RejectRevisionTx(ctx, n.LatestRevisionID, s.reviewer, "no") }()
+	a, b := <-results, <-results
+	if a != nil {
+		a, b = b, a
+	}
+	if a != nil || !errors.Is(b, ErrInvalidTransition) {
+		t.Fatalf("decisions: %v, %v", a, b)
+	}
+	var count int
+	requireOK(t, testPool.QueryRow(ctx, "SELECT count(*) FROM approvals").Scan(&count))
+	if count != 1 {
+		t.Fatalf("%d decisions", count)
+	}
+}
+
+func testAuditJSON(t *testing.T) {
+	s := setupStore(t)
+	n := s.submitted(t)
+	note := "quote \" slash \\ newline\n tab\t ☃"
+	requireOK(t, s.RejectRevisionTx(t.Context(), n.LatestRevisionID, s.reviewer, note))
+	page, err := s.ListAuditEvents(t.Context(), AuditFilter{ActorID: s.reviewer.ID, EventType: "revision_rejected", Query: "quote"})
+	requireOK(t, err)
+	if page.Total != 1 || len(page.Events) != 1 {
+		t.Fatal(page)
+	}
+	var details map[string]any
+	requireOK(t, json.Unmarshal([]byte(page.Events[0].Details), &details))
+	if details["note"] != note {
+		t.Fatal(details)
+	}
+}
+
+func testBlindFlag(t *testing.T) {
+	s := setupStore(t)
+	n := s.draft(t, "private")
+	_, err := s.CreateModerationFlagTx(t.Context(), n.ID, s.outsider, "reason")
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatal(err)
+	}
+}
+
+func testResolution(t *testing.T) {
+	s := setupStore(t)
+	ctx := t.Context()
+	n := s.draft(t, "team")
+	id, err := s.CreateModerationFlagTx(ctx, n.ID, s.owner, "reason")
+	requireOK(t, err)
+	if err = s.ResolveModerationFlagTx(ctx, id, s.outsider, "bad"); !errors.Is(err, ErrForbidden) {
+		t.Fatal(err)
+	}
+	requireOK(t, s.ResolveModerationFlagTx(ctx, id, s.reviewer, "fixed"))
+	if err = s.ResolveModerationFlagTx(ctx, id, s.reviewer, "again"); !errors.Is(err, ErrInvalidTransition) {
+		t.Fatal(err)
+	}
+	flags, err := s.ListModerationFlags(ctx, s.reviewer, "resolved")
+	requireOK(t, err)
+	if len(flags) != 1 || flags[0].ResolutionNote != "fixed" || flags[0].ResolvedByEmail != s.reviewer.Email {
+		t.Fatal(flags)
+	}
+}
+
+func testDashboard(t *testing.T) {
+	s := setupStore(t)
+	s.draft(t, "public")
+	s.draft(t, "private")
+	d, err := s.GetDashboardSummary(t.Context(), s.outsider)
+	requireOK(t, err)
+	if d.TotalNotebooks != 1 || len(d.RecentEvents) != 1 || len(d.RecentRevisions) != 0 {
+		t.Fatal(d)
+	}
+}
+
+func testDeleteWIP(t *testing.T) {
+	s := setupStore(t)
+	n := s.published(t)
+	_, err := s.StartNewDraftTx(t.Context(), n.ID, s.owner, 0, "work", "body")
+	requireOK(t, err)
+	requireOK(t, s.DeleteNotebookTx(t.Context(), n.ID, s.owner))
+	rows, err := s.ListNotebookRevisions(t.Context(), n.ID)
+	requireOK(t, err)
+	if len(rows) != 1 || rows[0].ID != n.LatestRevisionID || rows[0].ReviewNote != "approved" {
+		t.Fatal(rows)
+	}
+}
+
+func testOnboarding(t *testing.T) {
+	s := setupStore(t)
+	ctx := t.Context()
+	team, err := s.CreateTeamTx(ctx, s.admin, "Support")
+	requireOK(t, err)
+	p := CreateUserParams{Email: "support@example.com", PasswordHash: []byte("hash")}
+	id, err := s.OnboardMemberTx(ctx, s.admin, p, team, "member")
+	requireOK(t, err)
+	teams, err := s.ListTeamsWithMembers(ctx)
+	requireOK(t, err)
+	for _, item := range teams {
+		if item.ID == team && len(item.Members) == 1 && item.Members[0].UserID == id {
+			return
+		}
+	}
+	t.Fatal("missing onboarded member")
+}
+
+func testAuditRollback(t *testing.T) {
+	s := setupStore(t)
+	n := s.draft(t, "private")
+	// JSONB rejects a NUL even though encoding/json can marshal it.
+	if err := s.SubmitRevisionTx(t.Context(), n.LatestRevisionID, s.owner, "\x00"); err == nil {
+		t.Fatal("expected audit insert to fail")
+	}
+	r, err := s.GetRevision(t.Context(), n.LatestRevisionID)
+	requireOK(t, err)
+	if r.Status != "draft" {
+		t.Fatalf("unaudited transition to %q", r.Status)
+	}
+}
+
+func testDuplicateSlug(t *testing.T) {
+	s := setupStore(t)
+	n := s.draft(t, "private")
+	_, err := s.CreateDraftTx(t.Context(), s.owner, CreateDraftParams{Slug: n.Slug, Visibility: "private"})
+	if !errors.Is(err, ErrDuplicateSlug) {
+		t.Fatalf("unexpected duplicate error: %v", err)
 	}
 }

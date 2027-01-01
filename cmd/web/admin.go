@@ -1,13 +1,12 @@
 package main
 
 import (
-	"fmt"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/SShogun/ControlPlane/internal/data"
 	"github.com/SShogun/ControlPlane/internal/validator"
-	"golang.org/x/crypto/bcrypt"
 )
 
 type adminTeamForm struct {
@@ -44,7 +43,8 @@ func (app *Application) adminTeamOnboardSubmit(w http.ResponseWriter, r *http.Re
 		Role:     strings.TrimSpace(r.PostForm.Get("role")),
 	}
 
-	form.Check(validator.NotBlank(form.Email), "email", "Email is required")
+	form.Check(validator.MaxBytes(form.Password, 72), "password", "Password must be at most 72 bytes")
+	form.Check(validator.Matches(form.Email, validator.EmailRX), "email", "Email is required")
 	form.Check(validator.NotBlank(form.Password), "password", "Password is required")
 	form.Check(validator.MinChars(form.Password, 8), "password", "Password must be at least 8 characters")
 	form.Check(validator.NotBlank(form.TeamID), "team_id", "Team is required")
@@ -75,23 +75,21 @@ func (app *Application) adminTeamOnboardSubmit(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(form.Password), bcrypt.DefaultCost)
+	hash, err := data.HashPassword(form.Password)
 	if err != nil {
 		app.serverError(w, err)
 		return
 	}
 
-	userID, err := app.store.CreateUser(r.Context(), data.CreateUserParams{Email: form.Email, PasswordHash: hash})
+	_, err = app.store.OnboardMemberTx(r.Context(), *contextGetUser(r.Context()), data.CreateUserParams{Email: form.Email, PasswordHash: hash}, teamID, form.Role)
+	if errors.Is(err, data.ErrDuplicateEmail) {
+		http.Error(w, "Email already registered", http.StatusConflict)
+		return
+	}
 	if err != nil {
 		app.serverError(w, err)
 		return
 	}
-	if err := app.store.AddMembership(r.Context(), userID, teamID, form.Role); err != nil {
-		app.serverError(w, err)
-		return
-	}
-
-	app.logAuditEvent(r, "member_onboarded", "user", userID, fmt.Sprintf(`{"email": %q, "team_id": %d, "role": %q}`, form.Email, teamID, form.Role))
 	app.sessionManager.Put(r.Context(), "flash", "Member onboarded successfully.")
 	http.Redirect(w, r, "/admin/teams", http.StatusSeeOther)
 }
@@ -112,51 +110,23 @@ func (app *Application) deleteNotebookIfAllowed(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	revisions, err := app.store.ListNotebookRevisions(r.Context(), notebookID)
+	err := app.store.DeleteNotebookTx(r.Context(), notebookID, *user)
+	if errors.Is(err, data.ErrForbidden) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if errors.Is(err, data.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
 	if err != nil {
 		app.serverError(w, err)
 		return
 	}
-	if len(revisions) == 0 {
-		http.NotFound(w, r)
-		return
-	}
-
-	current := revisions[0]
-	action := ""
-	entityType := "notebook"
-	entityID := notebookID
-	details := fmt.Sprintf(`{"title": %q, "status": %q}`, current.Title, current.Status)
 	redirectTo := "/dashboard"
-
-	if current.Status == "draft" && user.ID == current.AuthorID {
-		action = "draft_deleted"
-		entityType = "notebook_revision"
-		entityID = current.ID
-		if len(revisions) == 1 {
-			if err := app.store.DeleteNotebook(r.Context(), notebookID); err != nil {
-				app.serverError(w, err)
-				return
-			}
-		} else {
-			if err := app.store.DeleteNotebookRevision(r.Context(), current.ID); err != nil {
-				app.serverError(w, err)
-				return
-			}
-		}
-	} else if allowAdminPublished && user.Role == "admin" && current.Status == "approved" {
-		action = "notebook_deleted"
+	if allowAdminPublished {
 		redirectTo = "/admin/teams"
-		if err := app.store.DeleteNotebook(r.Context(), notebookID); err != nil {
-			app.serverError(w, err)
-			return
-		}
-	} else {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
 	}
-
-	app.logAuditEvent(r, action, entityType, entityID, details)
 	app.sessionManager.Put(r.Context(), "flash", "Notebook deleted.")
 	http.Redirect(w, r, redirectTo, http.StatusSeeOther)
 }

@@ -2,6 +2,8 @@ package main
 
 import (
 	"net/http"
+
+	"github.com/SShogun/ControlPlane/internal/data"
 )
 
 func (app *Application) loginSubmit(w http.ResponseWriter, r *http.Request) {
@@ -16,6 +18,7 @@ func (app *Application) loginSubmit(w http.ResponseWriter, r *http.Request) {
 
 	user, err := app.store.GetUserByEmail(r.Context(), email)
 	if err != nil {
+		data.DummyPasswordCompare(password)
 		app.sessionManager.Put(r.Context(), "flash", "invalid credentials")
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
@@ -33,7 +36,7 @@ func (app *Application) loginSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	app.sessionManager.Put(r.Context(), "userID", user.ID)
 	app.sessionManager.Put(r.Context(), "flash", "You have been logged in!")
-	app.logAuditEvent(r, "user_login", "user", user.ID, "")
+	app.logAuditEvent(r, user.ID, "user_login", "user", user.ID)
 	http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
 }
 

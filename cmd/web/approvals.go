@@ -12,14 +12,10 @@ func (app *Application) approveRevisionSubmit(w http.ResponseWriter, r *http.Req
 	reviewer := contextGetUser(r.Context())
 
 	revisionID := app.readIDParam(r, "revID")
-	docID := app.readIDParam(r, "docID")
 	if revisionID == 0 {
 		revisionID = app.readIntForm(r, "revision_id")
 	}
-	if docID == 0 {
-		docID = app.readIntForm(r, "notebook_id")
-	}
-	if revisionID == 0 || docID == 0 {
+	if revisionID == 0 {
 		http.Error(w, "invalid approval submission", http.StatusBadRequest)
 		return
 	}
@@ -30,19 +26,28 @@ func (app *Application) approveRevisionSubmit(w http.ResponseWriter, r *http.Req
 	}
 	note := r.PostForm.Get("note")
 
-	err := app.store.ApproveRevisionTx(r.Context(), revisionID, docID, reviewer.ID, note)
+	revision, err := app.store.GetRevision(r.Context(), revisionID)
+	if err == data.ErrNotFound {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		app.serverError(w, err)
+		return
+	}
+	err = app.store.ApproveRevisionTx(r.Context(), revisionID, *reviewer, note)
 	if err != nil {
 		app.serverError(w, err)
 		return
 	}
 
 	app.sessionManager.Put(r.Context(), "flash", "Revision approved and published!")
-	http.Redirect(w, r, fmt.Sprintf("/notebooks/%d", docID), http.StatusSeeOther)
+	http.Redirect(w, r, fmt.Sprintf("/notebooks/%d", revision.NotebookID), http.StatusSeeOther)
 }
 
 func (app *Application) approvalQueue(w http.ResponseWriter, r *http.Request) {
 
-	revisions, err := app.store.ListSubmittedRevisions(r.Context())
+	revisions, err := app.store.ListSubmittedRevisions(r.Context(), *contextGetUser(r.Context()))
 	if err != nil {
 		app.serverError(w, err)
 		return
@@ -62,7 +67,7 @@ func (app *Application) approvalReviewView(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	revisions, err := app.store.ListSubmittedRevisions(r.Context())
+	revisions, err := app.store.ListSubmittedRevisions(r.Context(), *contextGetUser(r.Context()))
 	if err != nil {
 		app.serverError(w, err)
 		return
@@ -103,7 +108,7 @@ func (app *Application) rejectRevisionSubmit(w http.ResponseWriter, r *http.Requ
 	}
 	note := r.PostForm.Get("note")
 
-	err := app.store.RejectRevisionTx(r.Context(), revisionID, reviewer.ID, note)
+	err := app.store.RejectRevisionTx(r.Context(), revisionID, *reviewer, note)
 	if err != nil {
 		app.serverError(w, err)
 		return

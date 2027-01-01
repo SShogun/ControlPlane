@@ -16,6 +16,7 @@ func TestRealTemplatesRenderShowcaseSurfaces(t *testing.T) {
 	}
 
 	store := newFakeStore()
+	store.notebooks[3] = data.Notebook{ID: 3, OwnerID: 7, Visibility: "private"}
 	store.revisions[3] = []data.NotebookRevision{{
 		ID:         30,
 		NotebookID: 3,

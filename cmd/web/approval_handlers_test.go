@@ -11,10 +11,11 @@ import (
 func TestApproveRevisionSubmitRunsApprovalTransaction(t *testing.T) {
 	store := newFakeStore()
 	app := newTestApplication(store, nil)
+	store.submittedRevision = data.NotebookRevision{ID: 3, NotebookID: 9}
 	reviewer := &data.User{ID: 42, Email: "reviewer@example.com"}
 
 	req := httptest.NewRequest(http.MethodPost, "/approvals/approve", nil)
-	req = addRouteParam(req, "docID", "9")
+	req = addRouteParam(req, "docID", "999")
 	req = addRouteParam(req, "revID", "3")
 	req = req.WithContext(contextSetUser(req.Context(), reviewer))
 

@@ -152,3 +152,19 @@ func TestValidatorAddFieldError(t *testing.T) {
 		t.Fatalf("expected first message to persist; got %q", got)
 	}
 }
+
+func TestEmail(t *testing.T) {
+	if !Matches("a+b@example.org", EmailRX) || Matches("a b@example.org", EmailRX) || Matches("a@host", EmailRX) {
+		t.Error("unexpected email validation")
+	}
+}
+func TestSlug(t *testing.T) {
+	if !Matches("ops-123", SlugRX) || Matches("ops--test", SlugRX) || Matches("Ops", SlugRX) {
+		t.Error("unexpected slug validation")
+	}
+}
+func TestMaxBytes(t *testing.T) {
+	if !MaxBytes("é", 2) || MaxBytes("é", 1) {
+		t.Error("expected UTF-8 byte length")
+	}
+}

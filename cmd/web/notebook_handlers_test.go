@@ -91,6 +91,7 @@ func TestNotebookViewRejectsInvalidID(t *testing.T) {
 
 func TestNotebookViewRendersRevisionAndTags(t *testing.T) {
 	store := newFakeStore()
+	store.notebooks[1] = data.Notebook{ID: 1, OwnerID: 7, Visibility: "private"}
 	store.revisions[1] = []data.NotebookRevision{{
 		ID:         10,
 		NotebookID: 1,
@@ -108,6 +109,7 @@ func TestNotebookViewRendersRevisionAndTags(t *testing.T) {
 		"notebook-view.page.tmpl": parseTemplate("notebook-view.page.tmpl", "{{.CurrentRevision.Title}}|{{len .Tags}}"),
 	})
 	req := httptest.NewRequest(http.MethodGet, "/notebooks/1", nil)
+	req = req.WithContext(contextSetUser(req.Context(), &data.User{ID: 7}))
 	req = addRouteParam(req, "id", "1")
 
 	rr := serveWithSession(app, app.notebookView, req)

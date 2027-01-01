@@ -37,6 +37,14 @@ BEGIN
     END IF;
 END $$;
 
+-- Editing used to add a draft each time. Close all but the newest open revision, or the index below cannot be built.
+UPDATE notebook_revisions r SET status = 'rejected'
+WHERE r.status IN ('draft', 'submitted') AND EXISTS (
+    SELECT FROM notebook_revisions newer
+    WHERE newer.notebook_id = r.notebook_id AND newer.status IN ('draft', 'submitted')
+      AND (newer.created_at, newer.id) > (r.created_at, r.id)
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_revisions_one_wip_per_notebook
     ON notebook_revisions (notebook_id) WHERE status IN ('draft', 'submitted');
 CREATE INDEX IF NOT EXISTS idx_revisions_notebook_order

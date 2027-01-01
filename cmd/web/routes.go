@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 
+	storedata "github.com/SShogun/ControlPlane/internal/data"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/gorilla/csrf"
@@ -95,29 +96,29 @@ func (app *Application) dashboard(w http.ResponseWriter, r *http.Request) {
 	user := contextGetUser(r.Context())
 	data := app.newTemplateData(r)
 	if user != nil {
-		revisions, err := app.store.ListRecentDrafts(r.Context(), user.ID)
+		summary, err := app.store.GetDashboardSummary(r.Context(), *user)
 		if err != nil {
 			app.serverError(w, err)
 			return
 		}
-		data.Revisions = revisions
+		data.Revisions = summary.RecentRevisions
 	}
 	app.render(w, r, http.StatusOK, "dashboard.page.tmpl", data)
 }
 
 func (app *Application) adminAudit(w http.ResponseWriter, r *http.Request) {
 	data := app.newTemplateData(r)
-	events, err := app.store.ListAuditEvents(r.Context())
+	events, err := app.store.ListAuditEvents(r.Context(), storedata.AuditFilter{})
 	if err != nil {
 		app.serverError(w, err)
 		return
 	}
-	data.AuditEvents = events
+	data.AuditEvents = events.Events
 	app.render(w, r, http.StatusOK, "admin-audit.page.tmpl", data)
 }
 
 func (app *Application) moderationQueue(w http.ResponseWriter, r *http.Request) {
-	flags, err := app.store.ListModerationFlags(r.Context())
+	flags, err := app.store.ListModerationFlags(r.Context(), *contextGetUser(r.Context()), "open")
 	if err != nil {
 		app.serverError(w, err)
 		return
@@ -133,11 +134,10 @@ func (app *Application) resolveModerationFlagSubmit(w http.ResponseWriter, r *ht
 		http.Error(w, "invalid moderation flag", http.StatusBadRequest)
 		return
 	}
-	if err := app.store.ResolveModerationFlag(r.Context(), flagID); err != nil {
+	if err := app.store.ResolveModerationFlagTx(r.Context(), flagID, *contextGetUser(r.Context()), r.PostForm.Get("resolution_note")); err != nil {
 		app.serverError(w, err)
 		return
 	}
-	app.logAuditEvent(r, "moderation_flag_resolved", "moderation_flag", flagID, "")
 	app.sessionManager.Put(r.Context(), "flash", "Moderation flag resolved.")
 	http.Redirect(w, r, "/moderation", http.StatusSeeOther)
 }

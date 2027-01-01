@@ -57,8 +57,14 @@ func (app *Application) notebookCreateSubmit(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	id, err := app.store.CreateDraft(r.Context(), data.CreateDraftParams{
+	teamID := 0
+	if len(user.Teams) > 0 {
+		teamID = user.Teams[0].TeamID
+	}
+	id, err := app.store.CreateDraftTx(r.Context(), *user, data.CreateDraftParams{
 		AuthorID:   user.ID,
+		TeamID:     teamID,
+		Tags:       strings.Split(form.Tags, ","),
 		Title:      form.Title,
 		Slug:       form.Slug,
 		Visibility: form.Visibility,
@@ -68,30 +74,12 @@ func (app *Application) notebookCreateSubmit(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "server error", http.StatusInternalServerError)
 		return
 	}
-	_, err = app.store.CreateNotebookRevision(r.Context(), data.CreateNotebookRevisionParams{
-		DocumentID: id,
-		AuthorID:   user.ID,
-		Title:      form.Title,
-		Body:       form.Body,
-		Status:     "draft",
-	})
-	if err != nil {
-		http.Error(w, "server error", http.StatusInternalServerError)
-		return
-	}
-	if err := app.attachTagsFromInput(r, id, form.Tags); err != nil {
-		app.serverError(w, err)
-		return
-	}
-
-	// include title in audit details
-	app.logAuditEvent(r, "draft_created", "notebook", id, fmt.Sprintf(`{"title": %q}`, form.Title))
 	app.sessionManager.Put(r.Context(), "flash", "Draft Created")
 	http.Redirect(w, r, fmt.Sprintf("/notebooks/%d", id), http.StatusSeeOther)
 }
 
 func (app *Application) listNotebooks(w http.ResponseWriter, r *http.Request) {
-	notebooks, err := app.store.ListNotebooks(r.Context())
+	notebooks, err := app.store.ListNotebooks(r.Context(), *contextGetUser(r.Context()), data.NotebookFilter{})
 	if err != nil {
 		http.Error(w, "server error", http.StatusInternalServerError)
 		return
@@ -110,6 +98,10 @@ func (app *Application) notebookView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	nb, ok := app.accessNotebook(w, r, id, false)
+	if !ok {
+		return
+	}
 	revisions, err := app.store.ListNotebookRevisions(r.Context(), id)
 	if err != nil {
 		http.Error(w, "server error", http.StatusInternalServerError)
@@ -121,13 +113,17 @@ func (app *Application) notebookView(w http.ResponseWriter, r *http.Request) {
 	}
 
 	viewData := app.newTemplateData(r)
+	user := contextGetUser(r.Context())
 	viewData.CurrentRevision = &revisions[0]
-	tags, err := app.store.ListNotebookTags(r.Context(), id)
-	if err != nil {
-		app.serverError(w, err)
-		return
+	if nb.IsPublished && nb.OwnerID != user.ID && user.Role != "admin" {
+		live, err := app.store.GetRevision(r.Context(), nb.CurrentPublishedRevisionID)
+		if err != nil || live.NotebookID != nb.ID || live.Status != "approved" {
+			http.NotFound(w, r)
+			return
+		}
+		viewData.CurrentRevision = &live
 	}
-	viewData.Tags = tags
+	viewData.Tags = nb.Tags
 
 	app.render(w, r, http.StatusOK, "notebook-view.page.tmpl", viewData)
 }
@@ -140,6 +136,10 @@ func (app *Application) notebookEditForm(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	nb, ok := app.accessNotebook(w, r, id, true)
+	if !ok {
+		return
+	}
 	revisions, err := app.store.ListNotebookRevisions(r.Context(), id)
 	if err != nil {
 		app.serverError(w, err)
@@ -152,17 +152,8 @@ func (app *Application) notebookEditForm(w http.ResponseWriter, r *http.Request)
 
 	td := app.newTemplateData(r)
 	td.CurrentRevision = &revisions[0]
-	td.Form = notebookForm{
-		Title: revisions[0].Title,
-		Body:  revisions[0].Body,
-	}
-	tags, err := app.store.ListNotebookTags(r.Context(), id)
-	if err != nil {
-		app.serverError(w, err)
-		return
-	}
-	tagNames := make([]string, 0, len(tags))
-	for _, tag := range tags {
+	tagNames := make([]string, 0, len(nb.Tags))
+	for _, tag := range nb.Tags {
 		tagNames = append(tagNames, tag.Name)
 	}
 	td.Form = notebookForm{
@@ -183,6 +174,9 @@ func (app *Application) notebookEditSubmit(w http.ResponseWriter, r *http.Reques
 	}
 
 	// Check if the latest revision is a draft
+	if _, ok := app.accessNotebook(w, r, notebookID, true); !ok {
+		return
+	}
 	revisions, err := app.store.ListNotebookRevisions(r.Context(), notebookID)
 	if err != nil {
 		app.serverError(w, err)
@@ -213,25 +207,17 @@ func (app *Application) notebookEditSubmit(w http.ResponseWriter, r *http.Reques
 	form.Check(validator.MaxChars(form.Body, 50000), "body", "Body must be 50,000 characters or less")
 
 	if !form.Valid() {
-		revisions, err := app.store.ListNotebookRevisions(r.Context(), notebookID)
-		if err != nil {
-			app.serverError(w, err)
-			return
-		}
 		td := app.newTemplateData(r)
-		if len(revisions) > 0 {
-			td.CurrentRevision = &revisions[0]
-		} else {
-			td.CurrentRevision = &data.NotebookRevision{NotebookID: notebookID}
-		}
+		td.CurrentRevision = &revisions[0]
 		td.Form = form
 		td.Errors = form.FieldErrors
 		app.render(w, r, http.StatusUnprocessableEntity, "notebook-edit.page.tmpl", td)
 		return
 	}
 
-	revisionID, err := app.store.UpdateDraft(r.Context(), data.UpdateDraftParams{
+	_, err = app.store.UpdateDraftTx(r.Context(), *user, data.UpdateDraftParams{
 		NotebookID: notebookID,
+		Tags:       strings.Split(form.Tags, ","),
 		AuthorID:   user.ID,
 		Title:      form.Title,
 		Body:       form.Body,
@@ -240,12 +226,6 @@ func (app *Application) notebookEditSubmit(w http.ResponseWriter, r *http.Reques
 		app.serverError(w, err)
 		return
 	}
-	if err := app.attachTagsFromInput(r, notebookID, form.Tags); err != nil {
-		app.serverError(w, err)
-		return
-	}
-
-	app.logAuditEvent(r, "draft_updated", "notebook_revision", revisionID, fmt.Sprintf(`{"title": %q}`, form.Title))
 	app.sessionManager.Put(r.Context(), "flash", "Draft updated")
 	http.Redirect(w, r, fmt.Sprintf("/notebooks/%d", notebookID), http.StatusSeeOther)
 }
@@ -269,17 +249,12 @@ func (app *Application) notebookFlagSubmit(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	flagID, err := app.store.CreateModerationFlag(r.Context(), data.CreateModerationFlagParams{
-		NotebookID:  notebookID,
-		ModeratorID: user.ID,
-		Reason:      reason,
-	})
+	_, err = app.store.CreateModerationFlagTx(r.Context(), notebookID, *user, reason)
 	if err != nil {
 		app.serverError(w, err)
 		return
 	}
 
-	app.logAuditEvent(r, "moderation_flag_created", "moderation_flag", flagID, fmt.Sprintf(`{"reason": %q}`, reason))
 	app.sessionManager.Put(r.Context(), "flash", "Notebook flagged for moderation.")
 	http.Redirect(w, r, fmt.Sprintf("/notebooks/%d", notebookID), http.StatusSeeOther)
 }
@@ -292,6 +267,9 @@ func (app *Application) notebookSubmitForApproval(w http.ResponseWriter, r *http
 		return
 	}
 
+	if _, ok := app.accessNotebook(w, r, notebookID, true); !ok {
+		return
+	}
 	revisions, err := app.store.ListNotebookRevisions(r.Context(), notebookID)
 	if err != nil {
 		app.serverError(w, err)
@@ -315,16 +293,12 @@ func (app *Application) notebookSubmitForApproval(w http.ResponseWriter, r *http
 	}
 	msg := r.PostForm.Get("message")
 
-	err = app.store.UpdateRevisionStatus(r.Context(), data.UpdateRevisionStatusParams{
-		ID:     revision.ID,
-		Status: "submitted",
-	})
+	err = app.store.SubmitRevisionTx(r.Context(), revision.ID, *contextGetUser(r.Context()), msg)
 	if err != nil {
 		app.serverError(w, err)
 		return
 	}
 
-	app.logAuditEvent(r, "revision_submitted", "notebook_revision", revision.ID, fmt.Sprintf(`{"message": %q}`, msg))
 	app.sessionManager.Put(r.Context(), "flash", "Draft submitted for approval.")
 	http.Redirect(w, r, fmt.Sprintf("/notebooks/%d", notebookID), http.StatusSeeOther)
 }
@@ -339,7 +313,7 @@ func (app *Application) notebooksSearch(w http.ResponseWriter, r *http.Request) 
 	td.Form = searchForm{Query: query}
 
 	if query != "" {
-		notebooks, err := app.store.SearchNotebooks(r.Context(), query)
+		notebooks, err := app.store.SearchNotebooks(r.Context(), *contextGetUser(r.Context()), data.NotebookFilter{Query: query})
 		if err != nil {
 			app.serverError(w, err)
 			return
@@ -350,19 +324,16 @@ func (app *Application) notebooksSearch(w http.ResponseWriter, r *http.Request) 
 	app.render(w, r, http.StatusOK, "notebooks-search.page.tmpl", td)
 }
 
-func (app *Application) attachTagsFromInput(r *http.Request, notebookID int, input string) error {
-	for _, rawTag := range strings.Split(input, ",") {
-		name := strings.ToLower(strings.TrimSpace(rawTag))
-		if name == "" {
-			continue
-		}
-		tagID, err := app.store.CreateTag(r.Context(), name)
-		if err != nil {
-			return err
-		}
-		if err := app.store.AttachTag(r.Context(), notebookID, tagID); err != nil {
-			return err
-		}
+func (app *Application) accessNotebook(w http.ResponseWriter, r *http.Request, id int, edit bool) (data.Notebook, bool) {
+	n, err := app.store.GetNotebook(r.Context(), id)
+	u := contextGetUser(r.Context())
+	if err != nil && err != data.ErrNotFound {
+		app.serverError(w, err)
+		return data.Notebook{}, false
 	}
-	return nil
+	if err == data.ErrNotFound || u == nil || !u.CanViewNotebook(n) || edit && n.OwnerID != u.ID && u.Role != "admin" {
+		http.NotFound(w, r)
+		return data.Notebook{}, false
+	}
+	return n, true
 }

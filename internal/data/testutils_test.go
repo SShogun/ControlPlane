@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -68,4 +69,71 @@ func teardownTestDB(t *testing.T, pool *pgxpool.Pool) {
 	if err != nil {
 		t.Fatalf("failed to truncate test tables: %v", err)
 	}
+}
+
+// Low-level fixtures exercise schema constraints outside the application workflow.
+func (s *PgxStore) AddMembership(ctx context.Context, userID, teamID int, role string) error {
+	const query = `
+		INSERT INTO memberships (user_id, team_id, role)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (user_id, team_id) DO UPDATE SET role = EXCLUDED.role
+	`
+
+	_, err := s.DB.Exec(ctx, query, userID, teamID, role)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (s *PgxStore) CreateNotebookRevision(ctx context.Context, params CreateNotebookRevisionParams) (int, error) {
+	const query = `
+		INSERT INTO notebook_revisions (notebook_id, author_id, title, body, status, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+		RETURNING id
+	`
+
+	var newID int
+	err := s.DB.QueryRow(ctx, query, params.DocumentID, params.AuthorID, params.Title, params.Body, params.Status).Scan(&newID)
+	if err != nil {
+		return 0, err
+	}
+	return newID, nil
+}
+
+func (s *PgxStore) CreateDraft(ctx context.Context, params CreateDraftParams) (int, error) {
+	const query = `
+		INSERT INTO notebooks (owner_id,title, content, slug, visibility, is_published, created_at, updated_at)
+		VALUES (NULLIF($5::bigint,0),$1, $2, $3, $4, false, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+		RETURNING id
+	`
+
+	var id int
+	if err := s.DB.QueryRow(ctx, query, params.Title, params.Body, params.Slug, params.Visibility, params.AuthorID).Scan(&id); err != nil {
+		return 0, err
+	}
+
+	return id, nil
+}
+
+func (s *PgxStore) UpdateRevisionStatus(ctx context.Context, params UpdateRevisionStatusParams) error {
+	const query = `
+		UPDATE notebook_revisions
+		SET status = $1, updated_at = CURRENT_TIMESTAMP
+		WHERE id = $2
+	`
+
+	_, err := s.DB.Exec(ctx, query, params.Status, params.ID)
+	return err
+}
+
+func (s *PgxStore) CreateUser(ctx context.Context, p CreateUserParams) (int, error) {
+	var id int
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var err error
+		id, err = insertUser(ctx, tx, p)
+		return err
+	})
+	return id, err
 }

@@ -17,15 +17,16 @@ import (
 var errTestNotFound = errors.New("test record not found")
 
 type fakeStore struct {
-	usersByID    map[int]data.User
-	usersByEmail map[string]data.User
-	notebooks    map[int]data.Notebook
-	revisions    map[int][]data.NotebookRevision
-	tags         map[int][]data.Tag
-	nextUserID   int
-	submitted    []data.NotebookRevision
-	auditEvents  []data.AuditEvent
-	flags        []data.ModerationFlag
+	data.UserStore
+	submittedRevision data.NotebookRevision
+	usersByID         map[int]data.User
+	usersByEmail      map[string]data.User
+	notebooks         map[int]data.Notebook
+	revisions         map[int][]data.NotebookRevision
+	tags              map[int][]data.Tag
+	submitted         []data.NotebookRevision
+	auditEvents       []data.AuditEvent
+	flags             []data.ModerationFlag
 
 	createDraftCalled    bool
 	createRevisionCalled bool
@@ -50,7 +51,6 @@ func newFakeStore() *fakeStore {
 		notebooks:    map[int]data.Notebook{},
 		revisions:    map[int][]data.NotebookRevision{},
 		tags:         map[int][]data.Tag{},
-		nextUserID:   1,
 	}
 }
 
@@ -79,21 +79,7 @@ func (s *fakeStore) CheckPassword(user data.User, password string) bool {
 	return user.ID != 0 && password == "test123"
 }
 
-func (s *fakeStore) CreateUser(ctx context.Context, params data.CreateUserParams) (int, error) {
-	for id, user := range s.usersByEmail {
-		_ = id
-		if user.Email == params.Email {
-			return user.ID, nil
-		}
-	}
-	userID := s.nextUserID
-	s.nextUserID++
-	user := data.User{ID: userID, Email: params.Email, PasswordHash: params.PasswordHash, Role: "member"}
-	s.addUser(user)
-	return userID, nil
-}
-
-func (s *fakeStore) ListNotebooks(ctx context.Context) ([]data.Notebook, error) {
+func (s *fakeStore) ListNotebooks(ctx context.Context, u data.User, f data.NotebookFilter) ([]data.Notebook, error) {
 	notebooks := make([]data.Notebook, 0, len(s.notebooks))
 	for _, notebook := range s.notebooks {
 		notebooks = append(notebooks, notebook)
@@ -101,25 +87,17 @@ func (s *fakeStore) ListNotebooks(ctx context.Context) ([]data.Notebook, error) 
 	return notebooks, nil
 }
 
-func (s *fakeStore) SearchNotebooks(ctx context.Context, query string) ([]data.Notebook, error) {
-	return s.ListNotebooks(ctx)
+func (s *fakeStore) SearchNotebooks(ctx context.Context, u data.User, f data.NotebookFilter) ([]data.Notebook, error) {
+	return s.ListNotebooks(ctx, u, f)
 }
 
-func (s *fakeStore) NotebookView(ctx context.Context, id int) ([]data.Notebook, error) {
-	notebook, ok := s.notebooks[id]
-	if !ok {
-		return nil, errTestNotFound
-	}
-	return []data.Notebook{notebook}, nil
-}
-
-func (s *fakeStore) CreateDraft(ctx context.Context, params data.CreateDraftParams) (int, error) {
+func (s *fakeStore) CreateDraftTx(ctx context.Context, u data.User, params data.CreateDraftParams) (int, error) {
 	s.createDraftCalled = true
 	s.createDraftParams = params
-	return 1, nil
+	return s.CreateNotebookRevision(ctx, data.CreateNotebookRevisionParams{DocumentID: 1, AuthorID: u.ID, Title: params.Title, Body: params.Body, Status: "draft"})
 }
 
-func (s *fakeStore) UpdateDraft(ctx context.Context, params data.UpdateDraftParams) (int, error) {
+func (s *fakeStore) UpdateDraftTx(ctx context.Context, u data.User, params data.UpdateDraftParams) (int, error) {
 	s.createRevisionCalled = true
 	s.createRevisionParams = data.CreateNotebookRevisionParams{
 		DocumentID: params.NotebookID,
@@ -131,7 +109,8 @@ func (s *fakeStore) UpdateDraft(ctx context.Context, params data.UpdateDraftPara
 	return 2, nil
 }
 
-func (s *fakeStore) ListRecentDrafts(ctx context.Context, authorID int) ([]data.NotebookRevision, error) {
+func (s *fakeStore) GetDashboardSummary(ctx context.Context, u data.User) (data.DashboardSummary, error) {
+	authorID := u.ID
 	var drafts []data.NotebookRevision
 	for _, revisions := range s.revisions {
 		for _, revision := range revisions {
@@ -140,11 +119,11 @@ func (s *fakeStore) ListRecentDrafts(ctx context.Context, authorID int) ([]data.
 			}
 		}
 	}
-	return drafts, nil
+	return data.DashboardSummary{RecentRevisions: drafts}, nil
 }
 
-func (s *fakeStore) ListAuditEvents(ctx context.Context) ([]data.AuditEvent, error) {
-	return s.auditEvents, nil
+func (s *fakeStore) ListAuditEvents(ctx context.Context, f data.AuditFilter) (data.AuditPage, error) {
+	return data.AuditPage{Events: s.auditEvents}, nil
 }
 
 func (s *fakeStore) ListTeams(ctx context.Context) ([]data.Team, error) {
@@ -155,26 +134,9 @@ func (s *fakeStore) GetTeam(ctx context.Context, id int) (data.Team, error) {
 	return data.Team{}, errTestNotFound
 }
 
-func (s *fakeStore) AddMembership(ctx context.Context, userID, teamID int, role string) error {
-	return nil
-}
-
-func (s *fakeStore) DeleteNotebook(ctx context.Context, notebookID int) error {
+func (s *fakeStore) DeleteNotebookTx(ctx context.Context, notebookID int, u data.User) error {
 	delete(s.notebooks, notebookID)
 	delete(s.revisions, notebookID)
-	return nil
-}
-
-func (s *fakeStore) DeleteNotebookRevision(ctx context.Context, revisionID int) error {
-	for notebookID, revisions := range s.revisions {
-		filtered := make([]data.NotebookRevision, 0, len(revisions))
-		for _, revision := range revisions {
-			if revision.ID != revisionID {
-				filtered = append(filtered, revision)
-			}
-		}
-		s.revisions[notebookID] = filtered
-	}
 	return nil
 }
 
@@ -188,31 +150,19 @@ func (s *fakeStore) ListNotebookRevisions(ctx context.Context, notebookID int) (
 	return s.revisions[notebookID], nil
 }
 
-func (s *fakeStore) CreateTag(ctx context.Context, name string) (int, error) {
-	return 1, nil
-}
-
-func (s *fakeStore) AttachTag(ctx context.Context, notebookID, tagID int) error {
-	return nil
-}
-
-func (s *fakeStore) ListNotebookTags(ctx context.Context, notebookID int) ([]data.Tag, error) {
-	return s.tags[notebookID], nil
-}
-
 func (s *fakeStore) InsertAuditLog(ctx context.Context, params data.InsertAuditLogParams) error {
 	return nil
 }
 
-func (s *fakeStore) ApproveRevisionTx(ctx context.Context, revisionID, notebookID, reviewerID int, note string) error {
+func (s *fakeStore) ApproveRevisionTx(ctx context.Context, revisionID int, reviewer data.User, note string) error {
 	s.approveCalled = true
 	s.approvedRevID = revisionID
-	s.approvedDocID = notebookID
-	s.approvedUser = reviewerID
+	s.approvedDocID = s.submittedRevision.NotebookID
+	s.approvedUser = reviewer.ID
 	return nil
 }
 
-func (s *fakeStore) RejectRevisionTx(ctx context.Context, revisionID, reviewerID int, note string) error {
+func (s *fakeStore) RejectRevisionTx(ctx context.Context, revisionID int, reviewer data.User, note string) error {
 	s.rejectCalled = true
 	s.updateStatusCalled = true
 	s.updateStatusParams = data.UpdateRevisionStatusParams{
@@ -222,7 +172,7 @@ func (s *fakeStore) RejectRevisionTx(ctx context.Context, revisionID, reviewerID
 	return nil
 }
 
-func (s *fakeStore) ListSubmittedRevisions(ctx context.Context) ([]data.NotebookRevision, error) {
+func (s *fakeStore) ListSubmittedRevisions(ctx context.Context, u data.User) ([]data.NotebookRevision, error) {
 	return s.submitted, nil
 }
 
@@ -232,15 +182,15 @@ func (s *fakeStore) UpdateRevisionStatus(ctx context.Context, params data.Update
 	return nil
 }
 
-func (s *fakeStore) CreateModerationFlag(ctx context.Context, params data.CreateModerationFlagParams) (int, error) {
+func (s *fakeStore) CreateModerationFlagTx(ctx context.Context, id int, u data.User, reason string) (int, error) {
 	return 1, nil
 }
 
-func (s *fakeStore) ListModerationFlags(ctx context.Context) ([]data.ModerationFlag, error) {
+func (s *fakeStore) ListModerationFlags(ctx context.Context, u data.User, status string) ([]data.ModerationFlag, error) {
 	return s.flags, nil
 }
 
-func (s *fakeStore) ResolveModerationFlag(ctx context.Context, id int) error {
+func (s *fakeStore) ResolveModerationFlagTx(ctx context.Context, id int, u data.User, note string) error {
 	return nil
 }
 
@@ -281,4 +231,23 @@ func serveWithSession(app *Application, handler http.HandlerFunc, r *http.Reques
 	rr := httptest.NewRecorder()
 	app.sessionManager.LoadAndSave(handler).ServeHTTP(rr, r)
 	return rr
+}
+
+func (s *fakeStore) GetNotebook(ctx context.Context, id int) (data.Notebook, error) {
+	n, ok := s.notebooks[id]
+	if !ok {
+		return data.Notebook{}, data.ErrNotFound
+	}
+	n.Tags = s.tags[id]
+	return n, nil
+}
+func (s *fakeStore) SubmitRevisionTx(ctx context.Context, id int, u data.User, msg string) error {
+	return s.UpdateRevisionStatus(ctx, data.UpdateRevisionStatusParams{ID: id, Status: "submitted"})
+}
+
+func (s *fakeStore) GetRevision(ctx context.Context, id int) (data.NotebookRevision, error) {
+	if s.submittedRevision.ID != id {
+		return data.NotebookRevision{}, data.ErrNotFound
+	}
+	return s.submittedRevision, nil
 }

@@ -161,7 +161,7 @@ func (app *Application) rateLimitLogin(next http.Handler) http.Handler {
 		if r.Method == http.MethodPost && !limiter.allow(ip, time.Now()) {
 			app.logger.Warn("login rate limit exceeded", "client_ip", ip)
 			w.Header().Set("Retry-After", "60")
-			http.Error(w, "Too many login attempts. Please wait.", http.StatusTooManyRequests)
+			app.writeError(w, &apiError{status: http.StatusTooManyRequests, Code: "rate_limited", Message: "Too many sign-in attempts. Wait a minute and try again."})
 			return
 		}
 		next.ServeHTTP(w, r)

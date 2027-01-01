@@ -43,15 +43,18 @@ func (app *Application) sessionRoutes(r chi.Router) {
 		csrf.Path("/"),
 		csrf.CookieName("csrf_token"),
 		csrf.FieldName("csrf_token"),
+		csrf.RequestHeader("X-CSRF-Token"),
+		csrf.SameSite(csrf.SameSiteStrictMode),
 		csrf.ErrorHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			app.logger.Error("CSRF error", "reason", csrf.FailureReason(r), "host", r.Host, "referer", r.Referer())
-			http.Error(w, csrf.FailureReason(r).Error(), http.StatusForbidden)
+			app.logger.Warn("CSRF check failed", "reason", csrf.FailureReason(r), "route", r.URL.Path)
+			app.writeError(w, &apiError{status: http.StatusForbidden, Code: "invalid_csrf_token", Message: "Your session changed. Reload the page and try again."})
 		})),
 	)
 	r.Use(csrfMiddleware)
 
 	r.Use(app.authenticate)
 	r.With(app.allowMetrics).Method(http.MethodGet, "/metrics", app.metrics.handler())
+	r.Route("/api/v1", app.apiRoutes)
 
 	fileServer := http.FileServer(http.Dir("./ui/static/"))
 	r.Handle("/static/*", http.StripPrefix("/static", fileServer))

@@ -368,12 +368,13 @@ func (s *PgxStore) UpdateDraft(ctx context.Context, params UpdateDraftParams) (r
 		return 0, err
 	}
 
-	const insertRevisionQuery = `
-		INSERT INTO notebook_revisions (notebook_id, author_id, title, body, status, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, 'draft', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+	const updateRevisionQuery = `
+		UPDATE notebook_revisions
+		SET title = $3, body = $4, updated_at = CURRENT_TIMESTAMP
+		WHERE notebook_id = $1 AND author_id = $2 AND status = 'draft'
 		RETURNING id
 	`
-	if err = tx.QueryRow(ctx, insertRevisionQuery, params.NotebookID, params.AuthorID, params.Title, params.Body).Scan(&revisionID); err != nil {
+	if err = tx.QueryRow(ctx, updateRevisionQuery, params.NotebookID, params.AuthorID, params.Title, params.Body).Scan(&revisionID); err != nil {
 		return 0, err
 	}
 

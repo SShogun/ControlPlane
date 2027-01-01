@@ -61,11 +61,11 @@ func setupMigrations(pool *pgxpool.Pool) {
 
 // teardownTestDB now just clears the data, so tests stay isolated
 func teardownTestDB(t *testing.T, pool *pgxpool.Pool) {
-	tables := []string{"audit_logs", "audit_events", "notebook_revisions", "notebooks", "users"}
-	for _, table := range tables {
-		_, err := pool.Exec(context.Background(), "TRUNCATE TABLE "+table+" RESTART IDENTITY CASCADE")
-		if err != nil {
-			t.Errorf("failed to truncate table %s: %v", table, err)
-		}
+	t.Helper()
+	_, err := pool.Exec(t.Context(), `TRUNCATE TABLE moderation_flags, approvals, notebook_tags,
+		tags, audit_events, notebook_revisions, notebooks, memberships, teams, sessions, users
+		RESTART IDENTITY CASCADE`)
+	if err != nil {
+		t.Fatalf("failed to truncate test tables: %v", err)
 	}
 }

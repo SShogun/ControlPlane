@@ -84,9 +84,9 @@ func (s *PgxStore) ListAuditEvents(ctx context.Context, f AuditFilter) (AuditPag
 
 func (s *PgxStore) GetDashboardSummary(ctx context.Context, u User) (DashboardSummary, error) {
 	var d DashboardSummary
-	args := []any{u.Role == "admin", u.TeamIDs(), u.ID}
+	args := viewerArgs(u)
 	err := s.DB.QueryRow(ctx, `SELECT COUNT(*), COUNT(*) FILTER(WHERE n.is_published),
-		COUNT(*) FILTER(WHERE r.status = 'draft'), COUNT(*) FILTER(WHERE r.status = 'submitted'),
+		COUNT(*) FILTER(WHERE r.status = 'draft' AND ($1 OR n.owner_id = $3)), COUNT(*) FILTER(WHERE r.status = 'submitted' AND ($1 OR n.owner_id = $3 OR `+submittedToViewerSQL+`)),
 		COALESCE(SUM((SELECT COUNT(*) FROM moderation_flags f WHERE f.notebook_id = n.id AND f.resolved_at IS NULL)), 0)
 		FROM notebooks n LEFT JOIN notebook_revisions r ON r.notebook_id = n.id AND r.status IN ('draft', 'submitted')
 		WHERE `+visibleSQL, args...).Scan(&d.TotalNotebooks, &d.PublishedNotebooks, &d.DraftCount, &d.SubmittedCount, &d.OpenFlagCount)
@@ -104,6 +104,7 @@ func (s *PgxStore) GetDashboardSummary(ctx context.Context, u User) (DashboardSu
 		WHEN 'notebook' THEN ae.entity_id
 		WHEN 'notebook_revision' THEN (SELECT notebook_id FROM notebook_revisions WHERE id = ae.entity_id)
 		WHEN 'moderation_flag' THEN (SELECT notebook_id FROM moderation_flags WHERE id = ae.entity_id) END
-		WHERE `+visibleSQL+eventOrder+" LIMIT 6", args...)
+		WHERE `+visibleSQL+` AND ($1 OR n.owner_id = $3 OR ae.actor_id = $3 OR ae.event_type = 'revision_approved' OR `+
+		submittedToViewerSQL+")"+eventOrder+" LIMIT 6", args...)
 	return d, err
 }

@@ -7,9 +7,18 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const visibleSQL = `($1 OR n.visibility = 'public' OR
-		(n.visibility = 'team' AND n.team_id = ANY($2::bigint[])) OR
-		(n.visibility = 'private' AND n.owner_id = $3))`
+// submittedToViewerSQL is true while a revision waits for a review this viewer may do. It takes viewerArgs.
+const submittedToViewerSQL = `(EXISTS (SELECT FROM notebook_revisions s WHERE s.notebook_id = n.id AND s.status = 'submitted') AND
+		((n.visibility = 'public' AND $4) OR (n.visibility = 'team' AND n.team_id = ANY($5::bigint[]))))`
+
+// visibleSQL is User.CanViewNotebook in SQL. It takes viewerArgs.
+const visibleSQL = `($1 OR (n.visibility = 'private' AND n.owner_id = $3) OR
+		((n.visibility = 'public' OR (n.visibility = 'team' AND n.team_id = ANY($2::bigint[]))) AND
+		(n.is_published OR n.owner_id = $3 OR ` + submittedToViewerSQL + `)))`
+
+func viewerArgs(u User) []any {
+	return []any{u.Role == "admin", u.TeamIDs(), u.ID, u.Role == "reviewer", u.reviewTeams()}
+}
 
 const reviewableSQL = `($1 OR (n.visibility = 'public' AND $2) OR
 		(n.visibility = 'team' AND n.team_id = ANY($3::bigint[])))`
@@ -50,17 +59,22 @@ func (s *PgxStore) ListNotebooks(ctx context.Context, u User, f NotebookFilter) 
 
 func (s *PgxStore) SearchNotebooks(ctx context.Context, u User, f NotebookFilter) ([]Notebook, error) {
 	const sql = notebookSQL + `
-		CROSS JOIN websearch_to_tsquery('english', $8) q
+		CROSS JOIN websearch_to_tsquery('english', $10) q
 		WHERE ` + visibleSQL + `
-		AND ($4 = '' OR latest.status = $4) AND ($5 = '' OR n.visibility = $5)
-		AND ($6::bigint = 0 OR n.team_id = $6)
-		AND ($7 = '' OR EXISTS (SELECT FROM notebook_tags nt JOIN tags g ON g.id = nt.tag_id
-		WHERE nt.notebook_id = n.id AND g.name = LOWER($7)))
-		AND ($8 = '' OR n.search_vector @@ q OR n.slug ILIKE $9 OR EXISTS
-		(SELECT FROM notebook_tags nt JOIN tags g ON g.id = nt.tag_id WHERE nt.notebook_id = n.id AND g.name ILIKE $9))
-		ORDER BY CASE WHEN $8<>'' THEN ts_rank(n.search_vector, q) END DESC, n.updated_at DESC, n.id DESC`
+		AND ($6 = '' OR $6 = CASE WHEN $1 OR n.owner_id = $3 OR ` + submittedToViewerSQL + ` THEN latest.status ELSE 'approved' END)
+		AND ($7 = '' OR n.visibility = $7) AND ($8::bigint = 0 OR n.team_id = $8)
+		AND ($9 = '' OR EXISTS (SELECT FROM notebook_tags nt JOIN tags g ON g.id = nt.tag_id
+		WHERE nt.notebook_id = n.id AND g.name = LOWER($9)))
+		AND ($10 = '' OR n.search_vector @@ q OR n.slug ILIKE $11 OR EXISTS
+		(SELECT FROM notebook_tags nt JOIN tags g ON g.id = nt.tag_id WHERE nt.notebook_id = n.id AND g.name ILIKE $11))
+		ORDER BY CASE WHEN $10<>'' THEN ts_rank(n.search_vector, q) END DESC, n.updated_at DESC, n.id DESC`
 	pattern := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(f.Query)
-	return queryRows[Notebook](ctx, s.DB, sql, u.Role == "admin", u.TeamIDs(), u.ID, f.Status, f.Visibility, f.TeamID, f.Tag, f.Query, "%"+pattern+"%")
+	args := append(viewerArgs(u), f.Status, f.Visibility, f.TeamID, f.Tag, f.Query, "%"+pattern+"%")
+	notebooks, err := queryRows[Notebook](ctx, s.DB, sql, args...)
+	for i, n := range notebooks {
+		notebooks[i] = n.ForViewer(u)
+	}
+	return notebooks, err
 }
 
 const revisionSQL = `SELECT nr.id, nr.notebook_id, nr.author_id, nr.title, nr.body, nr.status,

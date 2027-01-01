@@ -516,12 +516,14 @@ func TestStoreSecurityAndDurability(t *testing.T) {
 	t.Run("unseen notebook cannot be flagged", testBlindFlag)
 	t.Run("only scoped reviewers resolve flags once", testResolution)
 	t.Run("dashboard excludes hidden events", testDashboard)
+	t.Run("submitted work is shown to its reviewers only", testSubmittedVisibility)
+	t.Run("readers cannot tell a new draft exists", testHiddenWork)
 	t.Run("deleting WIP preserves live revision", testDeleteWIP)
 }
 
 type storeFixture struct {
 	*PgxStore
-	owner, reviewer, outsider, admin User
+	owner, reviewer, outsider, admin, member User
 }
 
 func setupStore(t *testing.T) storeFixture {
@@ -529,12 +531,12 @@ func setupStore(t *testing.T) storeFixture {
 	teardownTestDB(t, testPool)
 	_, err := testPool.Exec(t.Context(), `
  INSERT INTO teams(name) VALUES('Engineering'),('Operations');
- INSERT INTO users(email,password_hash) VALUES ('owner@example.com','original'),('review@example.com','x'),('other@example.com','x'),('admin@example.com','x');
- INSERT INTO memberships(user_id,team_id,role) VALUES (1,1,'member'),(2,1,'reviewer'),(3,2,'reviewer'),(4,2,'admin'),(4,1,'member');`)
+ INSERT INTO users(email,password_hash) VALUES ('owner@example.com','original'),('review@example.com','x'),('other@example.com','x'),('admin@example.com','x'),('member@example.com','x');
+ INSERT INTO memberships(user_id,team_id,role) VALUES (1,1,'member'),(2,1,'reviewer'),(3,2,'reviewer'),(4,2,'admin'),(4,1,'member'),(5,1,'member');`)
 	requireOK(t, err)
 	s := &PgxStore{DB: testPool}
 	user := func(id int) User { u, err := s.GetUser(t.Context(), id); requireOK(t, err); return u }
-	return storeFixture{s, user(1), user(2), user(3), user(4)}
+	return storeFixture{s, user(1), user(2), user(3), user(4), user(5)}
 }
 
 func requireOK(t *testing.T, err error) {
@@ -562,7 +564,12 @@ func (s storeFixture) submitted(t *testing.T) Notebook {
 
 func (s storeFixture) published(t *testing.T) Notebook {
 	t.Helper()
-	n := s.submitted(t)
+	return s.publish(t, s.draft(t, "team"))
+}
+
+func (s storeFixture) publish(t *testing.T, n Notebook) Notebook {
+	t.Helper()
+	requireOK(t, s.SubmitRevisionTx(t.Context(), n.LatestRevisionID, s.owner, "review"))
 	requireOK(t, s.ApproveRevisionTx(t.Context(), n.LatestRevisionID, s.reviewer, "approved"))
 	return n
 }
@@ -590,7 +597,7 @@ func testVisibility(t *testing.T) {
 	for _, tc := range []struct {
 		u     User
 		count int
-	}{{s.owner, 3}, {s.admin, 3}, {s.reviewer, 2}, {s.outsider, 1}} {
+	}{{s.owner, 3}, {s.admin, 3}, {s.reviewer, 0}, {s.outsider, 0}} {
 		for _, q := range []string{"", "restore"} {
 			search := s.ListNotebooks
 			if q != "" {
@@ -781,12 +788,44 @@ func testResolution(t *testing.T) {
 
 func testDashboard(t *testing.T) {
 	s := setupStore(t)
-	s.draft(t, "public")
+	s.publish(t, s.draft(t, "public"))
 	s.draft(t, "private")
-	d, err := s.GetDashboardSummary(t.Context(), s.outsider)
+	d, err := s.GetDashboardSummary(t.Context(), s.member)
 	requireOK(t, err)
-	if d.TotalNotebooks != 1 || len(d.RecentEvents) != 1 || len(d.RecentRevisions) != 0 {
+	if d.TotalNotebooks != 1 || len(d.RecentEvents) != 1 || d.RecentEvents[0].EventType != "revision_approved" || len(d.RecentRevisions) != 0 {
 		t.Fatal(d)
+	}
+}
+
+func testSubmittedVisibility(t *testing.T) {
+	s := setupStore(t)
+	s.submitted(t)
+	for _, tc := range []struct {
+		user User
+		want int
+	}{{s.owner, 1}, {s.admin, 1}, {s.reviewer, 1}, {s.member, 0}, {s.outsider, 0}} {
+		list, err := s.ListNotebooks(t.Context(), tc.user, NotebookFilter{})
+		requireOK(t, err)
+		if len(list) != tc.want {
+			t.Errorf("%s sees %d submitted notebooks, want %d", tc.user.Email, len(list), tc.want)
+		}
+	}
+}
+
+func testHiddenWork(t *testing.T) {
+	s := setupStore(t)
+	n := s.published(t)
+	_, err := s.StartNewDraftTx(t.Context(), n.ID, s.owner, 0, "secret plan", "body")
+	requireOK(t, err)
+	list, err := s.ListNotebooks(t.Context(), s.member, NotebookFilter{Status: "approved"})
+	requireOK(t, err)
+	if len(list) != 1 || list[0].LatestStatus != "approved" || list[0].LatestRevisionID != n.LatestRevisionID {
+		t.Fatalf("member should only see the published version, got %+v", list)
+	}
+	list, err = s.ListNotebooks(t.Context(), s.member, NotebookFilter{Status: "draft"})
+	requireOK(t, err)
+	if len(list) != 0 {
+		t.Fatal("status filter reveals someone else's draft")
 	}
 }
 

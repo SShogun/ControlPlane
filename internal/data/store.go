@@ -9,11 +9,11 @@ import (
 )
 
 type User struct {
-	ID           int
-	Email        string
-	PasswordHash []byte
-	Role         string
-	Teams        []TeamMembership
+	ID           int              `json:"id"`
+	Email        string           `json:"email"`
+	PasswordHash []byte           `json:"-"`
+	Role         string           `json:"role"`
+	Teams        []TeamMembership `json:"teams"`
 }
 
 type CreateUserParams struct {
@@ -22,10 +22,10 @@ type CreateUserParams struct {
 }
 
 type Team struct {
-	ID        int
-	Name      string
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID        int       `json:"id"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 type Membership struct {
@@ -36,53 +36,53 @@ type Membership struct {
 }
 
 type NotebookRevision struct {
-	ID            int
-	NotebookID    int
-	AuthorID      int
-	Title         string
-	Body          string
-	Status        string
-	ReviewNote    string
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-	AuthorEmail   string
-	ReviewerEmail string
-	NotebookTitle string
-	NotebookSlug  string
-	TeamName      string
-	VersionNumber int
+	ID            int       `json:"id"`
+	NotebookID    int       `json:"notebookId"`
+	AuthorID      int       `json:"authorId"`
+	Title         string    `json:"title"`
+	Body          string    `json:"body"`
+	Status        string    `json:"status"`
+	ReviewNote    string    `json:"reviewNote"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
+	AuthorEmail   string    `json:"authorEmail"`
+	ReviewerEmail string    `json:"reviewerEmail"`
+	NotebookTitle string    `json:"notebookTitle"`
+	NotebookSlug  string    `json:"notebookSlug"`
+	TeamName      string    `json:"teamName"`
+	VersionNumber int       `json:"versionNumber"`
 }
 
 type Tag struct {
-	ID        int
-	Name      string
-	CreatedAt time.Time
+	ID        int       `json:"id"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 type AuditEvent struct {
-	ID         int
-	ActorID    int
-	EventType  string
-	EntityType string
-	EntityID   int
-	CreatedAt  time.Time
-	ActorEmail string
-	Details    string
+	ID         int       `json:"id"`
+	ActorID    int       `json:"actorId"`
+	EventType  string    `json:"eventType"`
+	EntityType string    `json:"entityType"`
+	EntityID   int       `json:"entityId"`
+	CreatedAt  time.Time `json:"createdAt"`
+	ActorEmail string    `json:"actorEmail"`
+	Details    string    `json:"details"`
 }
 
 type ModerationFlag struct {
-	ID              int
-	NotebookID      int
-	ModeratorID     int
-	Reason          string
-	ResolvedAt      *time.Time
-	CreatedAt       time.Time
-	NotebookTitle   string
-	NotebookSlug    string
-	ReporterEmail   string
-	ResolvedByEmail string
-	ResolutionNote  string
-	ResolvedBy      int
+	ID              int        `json:"id"`
+	NotebookID      int        `json:"notebookId"`
+	ModeratorID     int        `json:"moderatorId"`
+	Reason          string     `json:"reason"`
+	ResolvedAt      *time.Time `json:"resolvedAt"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	NotebookTitle   string     `json:"notebookTitle"`
+	NotebookSlug    string     `json:"notebookSlug"`
+	ReporterEmail   string     `json:"reporterEmail"`
+	ResolvedByEmail string     `json:"resolvedByEmail"`
+	ResolutionNote  string     `json:"resolutionNote"`
+	ResolvedBy      int        `json:"resolvedBy"`
 }
 
 type NotebookTag struct {
@@ -121,23 +121,23 @@ type UserStore interface {
 }
 
 type Notebook struct {
-	ID                         int
-	TeamID                     int
-	Title                      string
-	Content                    string
-	Slug                       string
-	Visibility                 string
-	IsPublished                bool
-	CurrentPublishedRevisionID int
-	CreatedAt                  time.Time
-	UpdatedAt                  time.Time
-	OwnerID                    int
-	LatestRevisionID           int
-	OpenFlagCount              int
-	OwnerEmail                 string
-	TeamName                   string
-	LatestStatus               string
-	Tags                       []Tag
+	ID                         int       `json:"id"`
+	TeamID                     int       `json:"teamId"`
+	Title                      string    `json:"title"`
+	Content                    string    `json:"content"`
+	Slug                       string    `json:"slug"`
+	Visibility                 string    `json:"visibility"`
+	IsPublished                bool      `json:"isPublished"`
+	CurrentPublishedRevisionID int       `json:"currentPublishedRevisionId"`
+	CreatedAt                  time.Time `json:"createdAt"`
+	UpdatedAt                  time.Time `json:"updatedAt"`
+	OwnerID                    int       `json:"ownerId"`
+	LatestRevisionID           int       `json:"latestRevisionId"`
+	OpenFlagCount              int       `json:"openFlagCount"`
+	OwnerEmail                 string    `json:"ownerEmail"`
+	TeamName                   string    `json:"teamName"`
+	LatestStatus               string    `json:"latestStatus"`
+	Tags                       []Tag     `json:"tags"`
 }
 
 type CreateNotebookRevisionParams struct {
@@ -185,6 +185,7 @@ var (
 	ErrInvalidTransition    = errors.New("invalid transition")
 	ErrSelfApproval         = errors.New("cannot review own revision")
 	ErrDuplicateEmail       = errors.New("duplicate email")
+	ErrDuplicateTeam        = errors.New("duplicate team")
 	ErrDuplicateSlug        = errors.New("duplicate slug")
 	ErrActiveRevisionExists = errors.New("active revision exists")
 )
@@ -199,20 +200,20 @@ func DummyPasswordCompare(password string) {
 }
 
 type TeamMembership struct {
-	TeamID   int
-	TeamName string
-	Role     string
+	TeamID   int    `json:"teamId"`
+	TeamName string `json:"teamName"`
+	Role     string `json:"role"`
 }
 
 type TeamMember struct {
-	UserID int
-	Email  string
-	Role   string
+	UserID int    `json:"userId"`
+	Email  string `json:"email"`
+	Role   string `json:"role"`
 }
 
 type TeamWithMembers struct {
 	Team
-	Members []TeamMember
+	Members []TeamMember `json:"members"`
 }
 
 type AuditFilter struct {
@@ -226,8 +227,8 @@ type AuditFilter struct {
 }
 
 type AuditPage struct {
-	Events []AuditEvent
-	Total  int
+	Events []AuditEvent `json:"events"`
+	Total  int          `json:"total"`
 }
 
 type NotebookFilter struct {
@@ -239,13 +240,13 @@ type NotebookFilter struct {
 }
 
 type DashboardSummary struct {
-	TotalNotebooks     int
-	PublishedNotebooks int
-	DraftCount         int
-	SubmittedCount     int
-	OpenFlagCount      int
-	RecentRevisions    []NotebookRevision
-	RecentEvents       []AuditEvent
+	TotalNotebooks     int                `json:"totalNotebooks"`
+	PublishedNotebooks int                `json:"publishedNotebooks"`
+	DraftCount         int                `json:"draftCount"`
+	SubmittedCount     int                `json:"submittedCount"`
+	OpenFlagCount      int                `json:"openFlagCount"`
+	RecentRevisions    []NotebookRevision `json:"recentRevisions"`
+	RecentEvents       []AuditEvent       `json:"recentEvents"`
 }
 
 func (u User) HasTeam(id int) bool {
@@ -265,10 +266,35 @@ func (u User) TeamIDs() []int {
 	return ids
 }
 
+// CanEditNotebook reports whether the user may change the notebook and see its unfinished drafts.
+func (u User) CanEditNotebook(n Notebook) bool {
+	return u.Role == "admin" || (u.ID > 0 && n.OwnerID == u.ID)
+}
+
+// CanSeeLatest reports whether the user may see the newest revision, not only the published one.
+func (u User) CanSeeLatest(n Notebook) bool {
+	return u.CanEditNotebook(n) || (n.LatestStatus == "submitted" && u.CanReviewTeam(n.TeamID, n.Visibility))
+}
+
+// CanViewNotebook must allow the same notebooks as visibleSQL.
 func (u User) CanViewNotebook(n Notebook) bool {
-	return u.Role == "admin" || n.Visibility == "public" ||
-		(n.Visibility == "team" && u.HasTeam(n.TeamID)) ||
-		(n.Visibility == "private" && u.ID > 0 && n.OwnerID == u.ID)
+	switch {
+	case u.Role == "admin":
+		return true
+	case n.Visibility == "private":
+		return u.CanEditNotebook(n)
+	case n.Visibility == "public" || (n.Visibility == "team" && u.HasTeam(n.TeamID)):
+		return n.IsPublished || u.CanSeeLatest(n)
+	}
+	return false
+}
+
+// ForViewer hides the state of unfinished work from people who only see the published version.
+func (n Notebook) ForViewer(u User) Notebook {
+	if !u.CanSeeLatest(n) {
+		n.LatestStatus, n.LatestRevisionID = "approved", n.CurrentPublishedRevisionID
+	}
+	return n
 }
 
 func (u User) CanReviewTeam(id int, visibility string) bool {

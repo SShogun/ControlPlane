@@ -45,7 +45,7 @@ func (s *PgxStore) GetTeam(ctx context.Context, id int) (Team, error) {
 	row := s.DB.QueryRow(ctx, query, id)
 	var team Team
 	if err := row.Scan(&team.ID, &team.Name, &team.CreatedAt, &team.UpdatedAt); err != nil {
-		return Team{}, err
+		return Team{}, notFound(err)
 	}
 	return team, nil
 }
@@ -58,8 +58,10 @@ func queryRows[T any](ctx context.Context, db *pgxpool.Pool, sql string, args ..
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[T])
 }
 
+// notFound also covers a row that points at something that does not exist, such as an unknown team.
 func notFound(err error) error {
-	if errors.Is(err, pgx.ErrNoRows) {
+	var e *pgconn.PgError
+	if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &e) && e.Code == "23503") {
 		return ErrNotFound
 	}
 	return err
@@ -82,12 +84,13 @@ func (s *PgxStore) GetUser(ctx context.Context, id int) (User, error) {
 }
 
 func (s *PgxStore) GetUserByEmail(ctx context.Context, email string) (User, error) {
-	return loadUser(s.DB.QueryRow(ctx, userSQL+" WHERE u.email=$1", strings.ToLower(strings.TrimSpace(email))))
+	// Older accounts may have capitals in their stored address.
+	return loadUser(s.DB.QueryRow(ctx, userSQL+" WHERE LOWER(u.email)=$1 ORDER BY u.email=$1 DESC LIMIT 1", strings.ToLower(strings.TrimSpace(email))))
 }
 
 const userSQL = `SELECT u.id, u.email, u.password_hash,
-		(SELECT JSONB_AGG(JSONB_BUILD_OBJECT('TeamID', t.id, 'TeamName', t.name, 'Role', m.role) ORDER BY m.created_at, t.id)
-		FROM memberships m JOIN teams t ON t.id = m.team_id WHERE m.user_id = u.id)
+		COALESCE((SELECT JSONB_AGG(JSONB_BUILD_OBJECT('TeamID', t.id, 'TeamName', t.name, 'Role', m.role) ORDER BY m.created_at, t.id)
+		FROM memberships m JOIN teams t ON t.id = m.team_id WHERE m.user_id = u.id), '[]')
 		FROM users u`
 
 func loadUser(row pgx.Row) (User, error) {
@@ -162,7 +165,7 @@ func (s *PgxStore) OnboardMemberTx(ctx context.Context, actor User, p CreateUser
 			return err
 		}
 		if _, err = tx.Exec(ctx, "INSERT INTO memberships(user_id,team_id,role) VALUES($1,$2,$3)", id, teamID, role); err != nil {
-			return err
+			return notFound(err)
 		}
 		return audit(ctx, tx, actor.ID, "member_onboarded", "user", id, map[string]any{"email": p.Email, "team_id": teamID, "role": role})
 	})
@@ -176,7 +179,7 @@ func (s *PgxStore) CreateTeamTx(ctx context.Context, actor User, name string) (i
 	var id int
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, "INSERT INTO teams(name) VALUES($1) RETURNING id", name).Scan(&id); err != nil {
-			return err
+			return uniqueError(err, "teams_name_key", ErrDuplicateTeam)
 		}
 		return audit(ctx, tx, actor.ID, "team_created", "team", id, map[string]any{"name": name})
 	})
@@ -185,12 +188,11 @@ func (s *PgxStore) CreateTeamTx(ctx context.Context, actor User, name string) (i
 
 func lockNotebook(ctx context.Context, tx pgx.Tx, id int) (Notebook, error) {
 	var n Notebook
-	err := tx.QueryRow(ctx, `SELECT id, COALESCE(owner_id, 0), COALESCE(team_id, 0), visibility, is_published, title, content
-		FROM notebooks WHERE id = $1 FOR UPDATE`, id).Scan(&n.ID, &n.OwnerID, &n.TeamID, &n.Visibility, &n.IsPublished, &n.Title, &n.Content)
+	err := tx.QueryRow(ctx, `SELECT id, COALESCE(owner_id, 0), COALESCE(team_id, 0), visibility, is_published, title, content,
+		COALESCE((SELECT status FROM notebook_revisions WHERE notebook_id = notebooks.id ORDER BY created_at DESC, id DESC LIMIT 1), '')
+		FROM notebooks WHERE id = $1 FOR UPDATE`, id).Scan(&n.ID, &n.OwnerID, &n.TeamID, &n.Visibility, &n.IsPublished, &n.Title, &n.Content, &n.LatestStatus)
 	return n, notFound(err)
 }
-
-func canEdit(n Notebook, u User) bool { return u.Role == "admin" || u.ID > 0 && n.OwnerID == u.ID }
 
 func syncTags(ctx context.Context, tx pgx.Tx, id int, tags []string) error {
 	names := make([]string, 0, len(tags))
@@ -224,7 +226,7 @@ func insertDraft(ctx context.Context, tx pgx.Tx, id, author int, title, body str
 }
 
 func (s *PgxStore) CreateDraftTx(ctx context.Context, u User, p CreateDraftParams) (int, error) {
-	if p.Visibility == "team" && (p.TeamID <= 0 || u.Role != "admin" && !u.HasTeam(p.TeamID)) {
+	if (p.Visibility == "team" && p.TeamID <= 0) || (p.TeamID != 0 && u.Role != "admin" && !u.HasTeam(p.TeamID)) {
 		return 0, ErrForbidden
 	}
 	var id int
@@ -232,7 +234,7 @@ func (s *PgxStore) CreateDraftTx(ctx context.Context, u User, p CreateDraftParam
 		err := tx.QueryRow(ctx, `INSERT INTO notebooks(owner_id, team_id, title, content, slug, visibility, is_published)
 		VALUES($1, NULLIF($2::bigint, 0), $3, $4, $5, $6, false) RETURNING id`, u.ID, p.TeamID, p.Title, p.Body, p.Slug, p.Visibility).Scan(&id)
 		if err != nil {
-			return uniqueError(err, "notebooks_slug_key", ErrDuplicateSlug)
+			return notFound(uniqueError(err, "notebooks_slug_key", ErrDuplicateSlug))
 		}
 		rev, err := insertDraft(ctx, tx, id, u.ID, p.Title, p.Body)
 		if err != nil {
@@ -253,7 +255,7 @@ func (s *PgxStore) UpdateDraftTx(ctx context.Context, u User, p UpdateDraftParam
 		if err != nil {
 			return err
 		}
-		if !canEdit(n, u) {
+		if !u.CanEditNotebook(n) {
 			return ErrForbidden
 		}
 		err = tx.QueryRow(ctx, `UPDATE notebook_revisions SET title = $2, body = $3, updated_at = NOW()
@@ -285,7 +287,7 @@ func (s *PgxStore) StartNewDraftTx(ctx context.Context, id int, u User, source i
 		if err != nil {
 			return err
 		}
-		if !canEdit(n, u) {
+		if !u.CanEditNotebook(n) {
 			return ErrForbidden
 		}
 		var active bool
@@ -342,7 +344,7 @@ func (s *PgxStore) transition(ctx context.Context, id int, u User, status, note 
 		}
 		details := map[string]any{"notebook_id": n.ID}
 		if status == "submitted" {
-			if !canEdit(n, u) {
+			if !u.CanEditNotebook(n) {
 				return ErrForbidden
 			}
 			if r.Status != "draft" {
@@ -390,7 +392,7 @@ func (s *PgxStore) DeleteNotebookTx(ctx context.Context, id int, u User) error {
 		if err != nil {
 			return err
 		}
-		if !canEdit(n, u) {
+		if !u.CanEditNotebook(n) {
 			return ErrForbidden
 		}
 		if u.Role != "admin" {

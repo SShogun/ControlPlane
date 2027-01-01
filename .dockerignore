@@ -1,0 +1,9 @@
+# Only what the image is built from
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+!migrations
+!frontend
+frontend/node_modules

@@ -153,7 +153,7 @@ func (app *Application) apiRoutes(r chi.Router) {
 	r.Group(func(r chi.Router) {
 		r.Use(app.requireAPIUser)
 		r.Get("/auth/me", app.api(app.getMe))
-		r.Post("/auth/logout", app.api(app.apiLogout))
+		r.Post("/auth/logout", app.api(app.logout))
 		r.Get("/dashboard", app.api(app.getDashboard))
 		r.Get("/teams", app.api(app.getTeams))
 

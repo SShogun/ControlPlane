@@ -1,64 +1,75 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/SShogun/ControlPlane/internal/data"
+	"github.com/SShogun/ControlPlane/internal/validator"
+	"github.com/gorilla/csrf"
 )
 
-func (app *Application) loginSubmit(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil {
-		app.sessionManager.Put(r.Context(), "flash", "Invalid login submission")
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
-		return
+// maxPasswordBytes is where bcrypt stops reading.
+const maxPasswordBytes = 72
+
+func (app *Application) getMeta(w http.ResponseWriter, r *http.Request) error {
+	app.writeJSON(w, http.StatusOK, map[string]any{
+		"csrfToken": csrf.Token(r),
+		"demoMode":  app.config.DemoMode,
+		"env":       app.config.State,
+	})
+	return nil
+}
+
+func (app *Application) getMe(w http.ResponseWriter, r *http.Request) error {
+	app.writeJSON(w, http.StatusOK, map[string]any{"user": contextGetUser(r.Context())})
+	return nil
+}
+
+func (app *Application) login(w http.ResponseWriter, r *http.Request) error {
+	var input struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
 	}
-
-	email := r.PostForm.Get("email")
-	password := r.PostForm.Get("password")
-
-	user, err := app.store.GetUserByEmail(r.Context(), email)
+	if err := readJSON(w, r, &input); err != nil {
+		return err
+	}
+	user, err := app.checkCredentials(r, input.Email, input.Password)
 	if err != nil {
-		data.DummyPasswordCompare(password)
-		app.sessionManager.Put(r.Context(), "flash", "invalid credentials")
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
-		return
+		return err
 	}
-
-	if !app.store.CheckPassword(user, password) {
-		app.sessionManager.Put(r.Context(), "flash", "invalid credentials")
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
-		return
-	}
-
 	if err := app.sessionManager.RenewToken(r.Context()); err != nil {
-		app.serverError(w, err)
-		return
+		return err
 	}
 	app.sessionManager.Put(r.Context(), "userID", user.ID)
-	app.sessionManager.Put(r.Context(), "flash", "You have been logged in!")
 	app.logAuditEvent(r, user.ID, "user_login", "user", user.ID, nil)
-	http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
+	app.writeJSON(w, http.StatusOK, map[string]any{"user": user, "csrfToken": csrf.Token(r)})
+	return nil
 }
 
-type userLoginForm struct {
-	Email string
-}
-
-func (app *Application) loginForm(w http.ResponseWriter, r *http.Request) {
-	data := app.newTemplateData(r)
-	data.Form = userLoginForm{}
-	app.render(w, r, http.StatusOK, "login.page.tmpl", data)
-}
-
-func (app *Application) logout(w http.ResponseWriter, r *http.Request) {
-	if user := contextGetUser(r.Context()); user != nil {
-		app.logAuditEvent(r, user.ID, "user_logout", "user", user.ID, nil)
+// checkCredentials takes as long for an unknown address as for a wrong password, so neither can be told apart.
+func (app *Application) checkCredentials(r *http.Request, email, password string) (data.User, error) {
+	refused := &apiError{status: http.StatusUnauthorized, Code: "invalid_credentials", Message: "Email or password is incorrect."}
+	user, err := app.store.GetUserByEmail(r.Context(), email)
+	if err != nil && !errors.Is(err, data.ErrNotFound) {
+		return data.User{}, err
 	}
-	err := app.sessionManager.Destroy(r.Context())
-	if err != nil {
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
+	if err != nil || !validator.MaxBytes(password, maxPasswordBytes) {
+		data.DummyPasswordCompare(password)
+		return data.User{}, refused
 	}
-	app.sessionManager.Put(r.Context(), "flash", "You have been logged out!")
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	if !app.store.CheckPassword(user, password) {
+		return data.User{}, refused
+	}
+	return user, nil
+}
+
+func (app *Application) logout(w http.ResponseWriter, r *http.Request) error {
+	user := contextGetUser(r.Context())
+	app.logAuditEvent(r, user.ID, "user_logout", "user", user.ID, nil)
+	if err := app.sessionManager.Destroy(r.Context()); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }

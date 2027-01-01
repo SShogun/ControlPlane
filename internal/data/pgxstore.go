@@ -35,21 +35,6 @@ func (s *PgxStore) ListTeams(ctx context.Context) ([]Team, error) {
 	return teams, rows.Err()
 }
 
-func (s *PgxStore) GetTeam(ctx context.Context, id int) (Team, error) {
-	const query = `
-		SELECT id, name, created_at, updated_at
-		FROM teams
-		WHERE id = $1
-	`
-
-	row := s.DB.QueryRow(ctx, query, id)
-	var team Team
-	if err := row.Scan(&team.ID, &team.Name, &team.CreatedAt, &team.UpdatedAt); err != nil {
-		return Team{}, notFound(err)
-	}
-	return team, nil
-}
-
 func queryRows[T any](ctx context.Context, db *pgxpool.Pool, sql string, args ...any) ([]T, error) {
 	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {

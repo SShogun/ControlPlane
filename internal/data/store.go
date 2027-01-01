@@ -97,7 +97,6 @@ type UserStore interface {
 	GetUser(ctx context.Context, id int) (User, error)
 	CheckPassword(user User, password string) bool
 	ListTeams(context.Context) ([]Team, error)
-	GetTeam(context.Context, int) (Team, error)
 	CreateTeamTx(context.Context, User, string) (int, error)
 	ListTeamsWithMembers(context.Context) ([]TeamWithMembers, error)
 	OnboardMemberTx(context.Context, User, CreateUserParams, int, string) (int, error)

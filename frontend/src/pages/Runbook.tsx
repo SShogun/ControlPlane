@@ -155,6 +155,7 @@ function Actions({ detail, onChange }: { detail: NotebookDetail; onChange: () =>
   const close = () => setAsking(undefined);
   // An admin deletes the whole runbook. An owner takes back only the unpublished version of a live one.
   const draftOnly = notebook.isPublished && !isAdmin;
+  const discard = notebook.latestStatus === "submitted" ? "Withdraw submission" : "Discard draft";
 
   function startDraft() {
     void run(async () => {
@@ -179,7 +180,7 @@ function Actions({ detail, onChange }: { detail: NotebookDetail; onChange: () =>
       {permissions.canEdit && <LinkButton to={`${path}/edit`}>Edit draft</LinkButton>}
       {permissions.canRevise && <Button disabled={busy} onClick={startDraft}>{notebook.latestStatus === "rejected" ? "Revise" : "Start a new draft"}</Button>}
       <Button onClick={() => setAsking("flag")}>Flag a problem</Button>
-      {permissions.canDelete && <Button kind="danger" onClick={() => setAsking("delete")}>{draftOnly ? "Discard draft" : "Delete"}</Button>}
+      {permissions.canDelete && <Button kind="danger" onClick={() => setAsking("delete")}>{draftOnly ? discard : "Delete"}</Button>}
       {!asking && error && <div className="w-full"><ErrorNote error={error} /></div>}
 
       {asking === "submit" && (
@@ -201,14 +202,14 @@ function Actions({ detail, onChange }: { detail: NotebookDetail; onChange: () =>
         />
       )}
       {asking === "delete" && (
-        <Dialog title={draftOnly ? "Discard this draft?" : `Delete "${notebook.title}"?`} onClose={close}>
+        <Dialog title={draftOnly ? `${discard}?` : `Delete "${notebook.title}"?`} onClose={close}>
           <p className="mb-5">
-            {draftOnly ? "The live version stays as it is. The text of the draft is lost." : "The runbook and all its versions are removed for everyone. This cannot be undone."}
+            {draftOnly ? "The live version stays as it is. The text of the unpublished version is lost." : "The runbook and all its versions are removed for everyone. This cannot be undone."}
           </p>
           <ErrorNote error={error} />
           <div className="mt-4 flex justify-end gap-2">
             <Button onClick={close}>Cancel</Button>
-            <Button kind="danger" disabled={busy} onClick={remove}>{draftOnly ? "Discard draft" : "Delete"}</Button>
+            <Button kind="danger" disabled={busy} onClick={remove}>{draftOnly ? discard : "Delete"}</Button>
           </div>
         </Dialog>
       )}

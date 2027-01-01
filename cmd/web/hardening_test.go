@@ -22,6 +22,7 @@ func TestHardeningAndObservability(t *testing.T) {
 	t.Run("client address", testClientIP)
 	t.Run("new ports share one login limit", testLoginLimitIgnoresPort)
 	t.Run("login limiter stays bounded", testLoginLimiterBound)
+	t.Run("the demo allows switching people", testDemoLoginLimit)
 	t.Run("health and readiness", testHealth)
 	t.Run("metrics use route patterns", testMetricLabels)
 	t.Run("production metrics are for admins", testMetricsGate)
@@ -70,11 +71,11 @@ func testDemoMode(t *testing.T) {
 
 func testSecurityHeaders(t *testing.T) {
 	for _, secure := range []bool{false, true} {
-		app := newTestApplication(nil, nil)
+		app := newTestApplication()
 		app.config.SecureCookies = secure
 		h := get(app.securityHeaders(http.NotFoundHandler()), "/").Header()
 		if h.Get("X-Content-Type-Options") != "nosniff" || h.Get("X-Frame-Options") != "DENY" ||
-			!strings.Contains(h.Get("Content-Security-Policy"), "default-src 'self'") {
+			!strings.Contains(h.Get("Content-Security-Policy"), "default-src 'self'") || strings.Contains(h.Get("Content-Security-Policy"), "unsafe") {
 			t.Errorf("missing headers: %v", h)
 		}
 		if got := h.Get("Strict-Transport-Security") != ""; got != secure {
@@ -104,7 +105,7 @@ func testClientIP(t *testing.T) {
 }
 
 func testLoginLimitIgnoresPort(t *testing.T) {
-	h := newTestApplication(nil, nil).rateLimitLogin(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	h := newTestApplication().rateLimitLogin(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	for i := range loginBurst + 1 {
 		r := httptest.NewRequest(http.MethodPost, "/login", nil)
 		r.RemoteAddr = fmt.Sprintf("203.0.113.7:%d", 4000+i)
@@ -122,7 +123,7 @@ func testLoginLimitIgnoresPort(t *testing.T) {
 }
 
 func testLoginLimiterBound(t *testing.T) {
-	l := &loginLimiter{clients: map[string]*loginClient{}}
+	l := &loginLimiter{burst: loginBurst, clients: map[string]*loginClient{}}
 	now := time.Now()
 	for i := range maxLoginClients + 5 {
 		l.allow(fmt.Sprint(i), now.Add(time.Duration(i)*time.Millisecond))
@@ -136,8 +137,22 @@ func testLoginLimiterBound(t *testing.T) {
 	}
 }
 
+func testDemoLoginLimit(t *testing.T) {
+	app := newTestApplication()
+	app.config.DemoMode = true
+	h := app.rateLimitLogin(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	for i := range loginBurst * 3 {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/login", nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("attempt %d: got %d", i+1, rr.Code)
+		}
+	}
+}
+
 func testHealth(t *testing.T) {
-	app, h := newCSRFTestApp(nil)
+	app := newTestApplication()
+	h := app.routes()
 	if code := get(h, "/healthz").Code; code != http.StatusOK {
 		t.Errorf("healthz: %d", code)
 	}
@@ -152,27 +167,28 @@ func testHealth(t *testing.T) {
 }
 
 func testMetricLabels(t *testing.T) {
-	app, h := newCSRFTestApp(nil)
+	app := newTestApplication()
+	h := app.routes()
 	get(h, "/healthz")
-	get(h, "/no/such/page")
+	get(h, "/notebooks/4711")
 	app.logAuditEvent(httptest.NewRequest(http.MethodGet, "/", nil), 1, "user_login", "user", 1, nil)
 	body := get(h, "/metrics").Body.String()
 	for _, want := range []string{
 		`controlplane_http_requests_total{method="GET",route="/healthz",status_class="2xx"} 1`,
-		`controlplane_http_requests_total{method="GET",route="unmatched",status_class="4xx"} 1`,
+		`controlplane_http_requests_total{method="GET",route="/*",status_class="2xx"} 1`,
 		`controlplane_governance_events_total{event_type="user_login"} 1`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("missing %s", want)
 		}
 	}
-	if strings.Contains(body, "/no/such/page") {
+	if strings.Contains(body, "/notebooks/4711") {
 		t.Error("raw path used as a label")
 	}
 }
 
 func testMetricsGate(t *testing.T) {
-	app := newTestApplication(nil, nil)
+	app := newTestApplication()
 	app.config.State = Production
 	h := app.allowMetrics(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	for role, want := range map[string]int{"": 403, "reviewer": 403, "admin": 200} {

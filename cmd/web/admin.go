@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"net/http"
 	"strings"
 
@@ -9,124 +8,112 @@ import (
 	"github.com/SShogun/ControlPlane/internal/validator"
 )
 
-type adminTeamForm struct {
-	Email    string
-	Password string
-	TeamID   string
-	Role     string
-	validator.Validator
+type teamOption struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
 }
 
-func (app *Application) adminTeams(w http.ResponseWriter, r *http.Request) {
-	teams, err := app.store.ListTeams(r.Context())
-	if err != nil {
-		app.serverError(w, err)
-		return
-	}
-
-	data := app.newTemplateData(r)
-	data.Teams = teams
-	data.Form = adminTeamForm{Role: "member"}
-	app.render(w, r, http.StatusOK, "admin-teams.page.tmpl", data)
-}
-
-func (app *Application) adminTeamOnboardSubmit(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-
-	form := adminTeamForm{
-		Email:    strings.ToLower(strings.TrimSpace(r.PostForm.Get("email"))),
-		Password: r.PostForm.Get("password"),
-		TeamID:   r.PostForm.Get("team_id"),
-		Role:     strings.TrimSpace(r.PostForm.Get("role")),
-	}
-
-	form.Check(validator.MaxBytes(form.Password, 72), "password", "Password must be at most 72 bytes")
-	form.Check(validator.Matches(form.Email, validator.EmailRX), "email", "Email is required")
-	form.Check(validator.NotBlank(form.Password), "password", "Password is required")
-	form.Check(validator.MinChars(form.Password, 8), "password", "Password must be at least 8 characters")
-	form.Check(validator.NotBlank(form.TeamID), "team_id", "Team is required")
-	form.Check(form.Role == "member" || form.Role == "reviewer", "role", "Role must be member or reviewer")
-
-	teams, err := app.store.ListTeams(r.Context())
-	if err != nil {
-		app.serverError(w, err)
-		return
-	}
-
-	teamID := app.readIntForm(r, "team_id")
-	if teamID == 0 {
-		form.Check(false, "team_id", "Team is required")
-	}
-
-	if !form.Valid() {
-		data := app.newTemplateData(r)
-		data.Teams = teams
-		data.Form = form
-		data.Errors = form.FieldErrors
-		app.render(w, r, http.StatusUnprocessableEntity, "admin-teams.page.tmpl", data)
-		return
-	}
-
-	if _, err := app.store.GetTeam(r.Context(), teamID); err != nil {
-		app.serverError(w, err)
-		return
-	}
-
-	hash, err := data.HashPassword(form.Password)
-	if err != nil {
-		app.serverError(w, err)
-		return
-	}
-
-	_, err = app.store.OnboardMemberTx(r.Context(), *contextGetUser(r.Context()), data.CreateUserParams{Email: form.Email, PasswordHash: hash}, teamID, form.Role)
-	if errors.Is(err, data.ErrDuplicateEmail) {
-		http.Error(w, "Email already registered", http.StatusConflict)
-		return
-	}
-	if err != nil {
-		app.serverError(w, err)
-		return
-	}
-	app.sessionManager.Put(r.Context(), "flash", "Member onboarded successfully.")
-	http.Redirect(w, r, "/admin/teams", http.StatusSeeOther)
-}
-
-func (app *Application) notebookDeleteSubmit(w http.ResponseWriter, r *http.Request) {
-	app.deleteNotebookIfAllowed(w, r, false)
-}
-
-func (app *Application) adminNotebookDeleteSubmit(w http.ResponseWriter, r *http.Request) {
-	app.deleteNotebookIfAllowed(w, r, true)
-}
-
-func (app *Application) deleteNotebookIfAllowed(w http.ResponseWriter, r *http.Request, allowAdminPublished bool) {
+// getTeams lists the teams the user may file a notebook under.
+func (app *Application) getTeams(w http.ResponseWriter, r *http.Request) error {
 	user := contextGetUser(r.Context())
-	notebookID := app.readIDParam(r, "id")
-	if notebookID == 0 {
-		http.Error(w, "invalid id", http.StatusBadRequest)
-		return
+	options := []teamOption{}
+	if user.Role == "admin" {
+		teams, err := app.store.ListTeams(r.Context())
+		if err != nil {
+			return err
+		}
+		for _, team := range teams {
+			options = append(options, teamOption{team.ID, team.Name})
+		}
+	} else {
+		for _, team := range user.Teams {
+			options = append(options, teamOption{team.TeamID, team.TeamName})
+		}
 	}
+	app.writeJSON(w, http.StatusOK, map[string]any{"teams": options})
+	return nil
+}
 
-	err := app.store.DeleteNotebookTx(r.Context(), notebookID, *user)
-	if errors.Is(err, data.ErrForbidden) {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
-	if errors.Is(err, data.ErrNotFound) {
-		http.NotFound(w, r)
-		return
-	}
+func (app *Application) getTeamRosters(w http.ResponseWriter, r *http.Request) error {
+	teams, err := app.store.ListTeamsWithMembers(r.Context())
 	if err != nil {
-		app.serverError(w, err)
-		return
+		return err
 	}
-	redirectTo := "/dashboard"
-	if allowAdminPublished {
-		redirectTo = "/admin/teams"
+	app.writeJSON(w, http.StatusOK, map[string]any{"teams": teams})
+	return nil
+}
+
+func (app *Application) createTeam(w http.ResponseWriter, r *http.Request) error {
+	var input struct {
+		Name string `json:"name"`
 	}
-	app.sessionManager.Put(r.Context(), "flash", "Notebook deleted.")
-	http.Redirect(w, r, redirectTo, http.StatusSeeOther)
+	if err := readJSON(w, r, &input); err != nil {
+		return err
+	}
+	var v validator.Validator
+	v.Check(validator.NotBlank(input.Name) && validator.MaxChars(input.Name, 80), "name", "Name needs 1 to 80 characters.")
+	if err := invalid(&v); err != nil {
+		return err
+	}
+	id, err := app.store.CreateTeamTx(r.Context(), *contextGetUser(r.Context()), strings.TrimSpace(input.Name))
+	if err != nil {
+		return err
+	}
+	app.countEvent("team_created")
+	app.writeJSON(w, http.StatusCreated, map[string]int{"id": id})
+	return nil
+}
+
+func (app *Application) onboardMember(w http.ResponseWriter, r *http.Request) error {
+	var input struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+		TeamID   int    `json:"teamId"`
+		Role     string `json:"role"`
+	}
+	if err := readJSON(w, r, &input); err != nil {
+		return err
+	}
+	input.Email = strings.ToLower(strings.TrimSpace(input.Email))
+	var v validator.Validator
+	v.Check(validator.Matches(input.Email, validator.EmailRX), "email", "Enter a valid email address.")
+	v.Check(validator.MinChars(input.Password, 8), "password", "Password must be at least 8 characters.")
+	v.Check(validator.MaxBytes(input.Password, maxPasswordBytes), "password", "Password must be at most 72 bytes.")
+	v.Check(input.TeamID > 0, "teamId", "Choose a team.")
+	v.Check(input.Role == "member" || input.Role == "reviewer", "role", "Role must be member or reviewer.")
+	if err := invalid(&v); err != nil {
+		return err
+	}
+	hash, err := data.HashPassword(input.Password)
+	if err != nil {
+		return err
+	}
+	id, err := app.store.OnboardMemberTx(r.Context(), *contextGetUser(r.Context()),
+		data.CreateUserParams{Email: input.Email, PasswordHash: hash}, input.TeamID, input.Role)
+	if err != nil {
+		return err
+	}
+	app.countEvent("member_onboarded")
+	app.writeJSON(w, http.StatusCreated, map[string]int{"id": id})
+	return nil
+}
+
+func (app *Application) getAuditLog(w http.ResponseWriter, r *http.Request) error {
+	limit, err := queryInt(r, "limit", 50, 1, 100)
+	if err != nil {
+		return err
+	}
+	offset, err := queryInt(r, "offset", 0, 0, 1<<31)
+	if err != nil {
+		return err
+	}
+	query := r.URL.Query()
+	page, err := app.store.ListAuditEvents(r.Context(), data.AuditFilter{
+		EventType: query.Get("event_type"), EntityType: query.Get("entity_type"), Query: query.Get("q"), Limit: limit, Offset: offset,
+	})
+	if err != nil {
+		return err
+	}
+	app.writeJSON(w, http.StatusOK, page)
+	return nil
 }

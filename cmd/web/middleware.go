@@ -35,37 +35,9 @@ func (app *Application) authenticate(next http.Handler) http.Handler {
 	})
 }
 
-func (app *Application) requireAuthentication(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if contextGetUser(r.Context()) == nil {
-			http.Redirect(w, r, "/login", http.StatusSeeOther)
-			return
-		}
-
-		next.ServeHTTP(w, r)
-	})
-}
-
-func (app *Application) requireRole(role string) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			user := contextGetUser(r.Context())
-			allowed := user != nil && (user.Role == role || (role == "reviewer" && user.Role == "admin"))
-
-			if !allowed {
-				app.sessionManager.Put(r.Context(), "flash", "You do not have permission to do that.")
-				http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
-				return
-			}
-
-			next.ServeHTTP(w, r)
-		})
-	}
-}
-
-// securityHeaders limits what a browser may do with our pages. The server-rendered pages still use inline styles.
+// securityHeaders limits what a browser may do with our pages.
 func (app *Application) securityHeaders(next http.Handler) http.Handler {
-	const policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; " +
+	const policy = "default-src 'self'; img-src 'self' data:; object-src 'none'; " +
 		"base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
@@ -109,6 +81,7 @@ func extractClientIP(r *http.Request, trusted []netip.Prefix) string {
 
 const (
 	loginBurst        = 5
+	demoLoginBurst    = 60 // The demo switches person by signing in again, with passwords everyone knows.
 	maxLoginClients   = 10_000
 	loginClientExpiry = 3 * time.Minute
 )
@@ -118,8 +91,9 @@ type loginClient struct {
 	lastSeen time.Time
 }
 
-// loginLimiter allows each address 5 attempts at once and 5 more per minute.
+// loginLimiter allows each address burst attempts at once and as many again per minute.
 type loginLimiter struct {
+	burst   int
 	mu      sync.Mutex
 	clients map[string]*loginClient
 }
@@ -132,7 +106,7 @@ func (l *loginLimiter) allow(ip string, now time.Time) bool {
 		if len(l.clients) >= maxLoginClients {
 			l.evict(now)
 		}
-		client = &loginClient{limiter: rate.NewLimiter(rate.Every(time.Minute/loginBurst), loginBurst)}
+		client = &loginClient{limiter: rate.NewLimiter(rate.Every(time.Minute/time.Duration(l.burst)), l.burst)}
 		l.clients[ip] = client
 	}
 	client.lastSeen = now
@@ -155,7 +129,10 @@ func (l *loginLimiter) evict(now time.Time) {
 }
 
 func (app *Application) rateLimitLogin(next http.Handler) http.Handler {
-	limiter := &loginLimiter{clients: map[string]*loginClient{}}
+	limiter := &loginLimiter{burst: loginBurst, clients: map[string]*loginClient{}}
+	if app.config.DemoMode {
+		limiter.burst = demoLoginBurst
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ip := extractClientIP(r, app.config.TrustedProxies)
 		if r.Method == http.MethodPost && !limiter.allow(ip, time.Now()) {

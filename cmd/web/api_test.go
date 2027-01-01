@@ -110,9 +110,8 @@ func newAPIServer(t *testing.T, pool *pgxpool.Pool) *apiServer {
 	s.exec(`INSERT INTO memberships(user_id, team_id, role)
 		VALUES (1, 1, 'admin'), (2, 1, 'reviewer'), (3, 1, 'member'), (4, 2, 'member'), (5, 2, 'reviewer')`)
 
-	app := newTestApplication(nil, nil)
+	app := newTestApplication()
 	app.store = &data.PgxStore{DB: pool}
-	app.config.CSRFSecret = []byte("test-csrf-secret-exactly-32bytes")
 	app.sessionManager.Store = pgxstore.NewWithCleanupInterval(pool, 0)
 	s.handler = app.routes()
 	return s
@@ -229,6 +228,9 @@ func testAPIAnonymous(s *apiServer) {
 		visitor.wantError(http.StatusUnauthorized, "unauthorized", "GET", path, nil)
 	}
 	visitor.wantError(http.StatusNotFound, "not_found", "GET", "/nothing-here", nil)
+	for _, id := range []string{"0", "-1", "abc", "99999999999999999999"} {
+		s.as("alice").wantError(http.StatusNotFound, "not_found", "GET", "/notebooks/"+id, nil)
+	}
 }
 
 func testAPILogin(s *apiServer) {
@@ -290,6 +292,8 @@ func testAPIStrictBodies(s *apiServer) {
 		"empty":         {``, http.StatusBadRequest},
 		"too large":     {`{"body":"` + string(bytes.Repeat([]byte("a"), maxJSONBody)) + `"}`, http.StatusRequestEntityTooLarge},
 		"missing title": {`{"slug":"a","visibility":"private"}`, http.StatusUnprocessableEntity},
+		"long title":    {`{"slug":"a","visibility":"private","title":"` + strings.Repeat("a", 201) + `"}`, http.StatusUnprocessableEntity},
+		"long body":     {`{"slug":"a","visibility":"private","title":"a","body":"` + strings.Repeat("a", 50_001) + `"}`, http.StatusUnprocessableEntity},
 	} {
 		if w := c.send("POST", "/notebooks", tc.body); w.Code != tc.status {
 			s.Errorf("%s: got %d, want %d", name, w.Code, tc.status)

@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
+	"github.com/SShogun/ControlPlane/internal/data"
 	"net/http"
 	"time"
 
-	storedata "github.com/SShogun/ControlPlane/internal/data"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/gorilla/csrf"
@@ -23,6 +23,9 @@ func (app *Application) routes() http.Handler {
 	r.Get("/healthz", app.healthz)
 	r.Get("/readyz", app.readyz)
 	r.Group(app.sessionRoutes)
+	r.Handle("/api/*", app.api(func(http.ResponseWriter, *http.Request) error { return data.ErrNotFound }))
+	r.Get("/*", spa(app.assets))
+	r.Head("/*", spa(app.assets))
 	return r
 }
 
@@ -42,7 +45,6 @@ func (app *Application) sessionRoutes(r chi.Router) {
 		csrf.Secure(app.config.SecureCookies),
 		csrf.Path("/"),
 		csrf.CookieName("csrf_token"),
-		csrf.FieldName("csrf_token"),
 		csrf.RequestHeader("X-CSRF-Token"),
 		csrf.SameSite(csrf.SameSiteStrictMode),
 		csrf.ErrorHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,49 +57,6 @@ func (app *Application) sessionRoutes(r chi.Router) {
 	r.Use(app.authenticate)
 	r.With(app.allowMetrics).Method(http.MethodGet, "/metrics", app.metrics.handler())
 	r.Route("/api/v1", app.apiRoutes)
-
-	fileServer := http.FileServer(http.Dir("./ui/static/"))
-	r.Handle("/static/*", http.StripPrefix("/static", fileServer))
-
-	r.Get("/", app.home)
-	r.Get("/login", app.loginForm)
-	r.With(app.rateLimitLogin).Post("/login", app.loginSubmit)
-
-	r.Group(func(r chi.Router) {
-		r.Use(app.requireAuthentication)
-		r.Get("/dashboard", app.dashboard)
-		r.Post("/logout", app.logout)
-		r.Get("/notebooks/new", app.notebookCreateForm)
-		r.Post("/notebooks/new", app.notebookCreateSubmit)
-		r.Get("/notebooks", app.listNotebooks)
-		r.Get("/notebooks/search", app.notebooksSearch)
-		r.Get("/notebooks/{id}", app.notebookView)
-		r.Get("/notebooks/{id}/edit", app.notebookEditForm)
-		r.Post("/notebooks/{id}/edit", app.notebookEditSubmit)
-		r.Post("/notebooks/{id}/submit", app.notebookSubmitForApproval)
-		r.Post("/notebooks/{id}/delete", app.notebookDeleteSubmit)
-		r.Post("/notebooks/{id}/flag", app.notebookFlagSubmit)
-
-		r.Group(func(r chi.Router) {
-			r.Use(app.requireRole("reviewer"))
-
-			r.Get("/approvals", app.approvalQueue)
-			r.Get("/approvals/{id}", app.approvalReviewView)
-			r.Post("/approvals/approve", app.approveRevisionSubmit)
-			r.Post("/approvals/reject", app.rejectRevisionSubmit)
-			r.Get("/moderation", app.moderationQueue)
-			r.Post("/moderation/resolve", app.resolveModerationFlagSubmit)
-		})
-	})
-
-	r.Route("/admin", func(r chi.Router) {
-		r.Use(app.requireAuthentication)
-		r.Use(app.requireRole("admin"))
-		r.Get("/teams", app.adminTeams)
-		r.Post("/teams", app.adminTeamOnboardSubmit)
-		r.Post("/notebooks/{id}/delete", app.adminNotebookDeleteSubmit)
-		r.Get("/audit", app.adminAudit)
-	})
 }
 
 func (app *Application) healthz(w http.ResponseWriter, _ *http.Request) {
@@ -127,59 +86,4 @@ func (app *Application) allowMetrics(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func (app *Application) home(w http.ResponseWriter, r *http.Request) {
-	data := app.newTemplateData(r)
-	app.render(w, r, http.StatusOK, "home.page.tmpl", data)
-}
-
-func (app *Application) dashboard(w http.ResponseWriter, r *http.Request) {
-	user := contextGetUser(r.Context())
-	data := app.newTemplateData(r)
-	if user != nil {
-		summary, err := app.store.GetDashboardSummary(r.Context(), *user)
-		if err != nil {
-			app.serverError(w, err)
-			return
-		}
-		data.Revisions = summary.RecentRevisions
-	}
-	app.render(w, r, http.StatusOK, "dashboard.page.tmpl", data)
-}
-
-func (app *Application) adminAudit(w http.ResponseWriter, r *http.Request) {
-	data := app.newTemplateData(r)
-	events, err := app.store.ListAuditEvents(r.Context(), storedata.AuditFilter{})
-	if err != nil {
-		app.serverError(w, err)
-		return
-	}
-	data.AuditEvents = events.Events
-	app.render(w, r, http.StatusOK, "admin-audit.page.tmpl", data)
-}
-
-func (app *Application) moderationQueue(w http.ResponseWriter, r *http.Request) {
-	flags, err := app.store.ListModerationFlags(r.Context(), *contextGetUser(r.Context()), "open")
-	if err != nil {
-		app.serverError(w, err)
-		return
-	}
-	data := app.newTemplateData(r)
-	data.ModerationFlags = flags
-	app.render(w, r, http.StatusOK, "moderation.page.tmpl", data)
-}
-
-func (app *Application) resolveModerationFlagSubmit(w http.ResponseWriter, r *http.Request) {
-	flagID := app.readIntForm(r, "flag_id")
-	if flagID == 0 {
-		http.Error(w, "invalid moderation flag", http.StatusBadRequest)
-		return
-	}
-	if err := app.store.ResolveModerationFlagTx(r.Context(), flagID, *contextGetUser(r.Context()), r.PostForm.Get("resolution_note")); err != nil {
-		app.serverError(w, err)
-		return
-	}
-	app.sessionManager.Put(r.Context(), "flash", "Moderation flag resolved.")
-	http.Redirect(w, r, "/moderation", http.StatusSeeOther)
 }

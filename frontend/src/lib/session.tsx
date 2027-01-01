@@ -39,11 +39,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const canReview = user?.role === "reviewer" || user?.role === "admin";
 
   useEffect(() => {
-    getMeta().then(setMeta, (error: Error) => setFailure(error.message));
-    api.get<{ user: User }>("/auth/me").then(
-      (answer) => setUser(answer.user),
-      (error) => (error instanceof ApiError && error.status === 401 ? setUser(null) : setFailure(error.message)),
-    );
+    // One after the other: two first requests at once would each set a CSRF cookie, and one token would go stale.
+    async function start() {
+      setMeta(await getMeta());
+      try {
+        setUser((await api.get<{ user: User }>("/auth/me")).user);
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 401)) throw error;
+        setUser(null);
+      }
+    }
+    start().catch((error: Error) => setFailure(error.message));
     const forget = () => setUser(null);
     window.addEventListener("signed-out", forget);
     return () => window.removeEventListener("signed-out", forget);

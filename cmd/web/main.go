@@ -4,20 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"html/template"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/SShogun/ControlPlane/internal/data"
+	"github.com/SShogun/ControlPlane/internal/webui"
 	"github.com/alexedwards/scs/pgxstore"
 	"github.com/alexedwards/scs/v2"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -52,27 +52,9 @@ type Application struct {
 	logger         *slog.Logger
 	store          data.UserStore
 	sessionManager *scs.SessionManager
-	templateCache  map[string]*template.Template
+	assets         fs.FS
 	metrics        *metrics
 	pingDB         func(context.Context) error
-}
-
-func newTemplateCache(dir string) (map[string]*template.Template, error) {
-	cache := map[string]*template.Template{}
-	pages, err := filepath.Glob(filepath.Join(dir, "*.page.tmpl"))
-	if err != nil {
-		return nil, err
-	}
-
-	for _, page := range pages {
-		name := filepath.Base(page)
-		ts, err := template.ParseFiles(filepath.Join(dir, "base.layout.tmpl"), page)
-		if err != nil {
-			return nil, err
-		}
-		cache[name] = ts
-	}
-	return cache, nil
 }
 
 // loadConfig reads the environment. Production refuses to start on development defaults.
@@ -230,9 +212,9 @@ func run(ctx context.Context) error {
 	defer sessions.StopCleanup()
 	sessionManager.Store = sessions
 
-	templateCache, err := newTemplateCache("./ui/templates")
+	assets, err := webui.Assets()
 	if err != nil {
-		return fmt.Errorf("build template cache: %w", err)
+		return fmt.Errorf("open the built interface: %w", err)
 	}
 
 	app := &Application{
@@ -240,7 +222,7 @@ func run(ctx context.Context) error {
 		logger:         logger,
 		store:          &data.PgxStore{DB: pool},
 		sessionManager: sessionManager,
-		templateCache:  templateCache,
+		assets:         assets,
 		metrics:        newMetrics(pool),
 		pingDB:         pool.Ping,
 	}

@@ -1,0 +1,54 @@
+# The demo: docker compose up --build, then open http://localhost:6767
+# It has accounts with a public password, so it only listens on this machine. Do not use it as a production setup.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: controlplane
+      POSTGRES_PASSWORD: controlplane
+      POSTGRES_DB: controlplane
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP, so the temporary server that initialises a new database does not count as ready.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "controlplane", "-d", "controlplane"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  seed:
+    build: .
+    image: controlplane:local
+    command: ["/app/seed"]
+    environment:
+      DATABASE_URL: &database postgres://controlplane:controlplane@db:5432/controlplane?sslmode=disable
+    healthcheck:
+      disable: true
+    depends_on:
+      db:
+        condition: service_healthy
+
+  app:
+    image: controlplane:local
+    environment:
+      DATABASE_URL: *database
+      DEMO_MODE: "true"
+    ports:
+      - "127.0.0.1:6767:6767"
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+
+  # docker compose --profile metrics up --build
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: ["metrics"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      - app
+
+volumes:
+  data:

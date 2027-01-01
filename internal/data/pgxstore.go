@@ -2,10 +2,13 @@ package data
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -32,647 +35,397 @@ func (s *PgxStore) ListTeams(ctx context.Context) ([]Team, error) {
 	return teams, rows.Err()
 }
 
-func (s *PgxStore) GetTeam(ctx context.Context, id int) (Team, error) {
-	const query = `
-		SELECT id, name, created_at, updated_at
-		FROM teams
-		WHERE id = $1
-	`
-
-	row := s.DB.QueryRow(ctx, query, id)
-	var team Team
-	if err := row.Scan(&team.ID, &team.Name, &team.CreatedAt, &team.UpdatedAt); err != nil {
-		return Team{}, err
-	}
-	return team, nil
-
-}
-
-func (s *PgxStore) AddMembership(ctx context.Context, userID, teamID int, role string) error {
-	const query = `
-		INSERT INTO memberships (user_id, team_id, role)
-		VALUES ($1, $2, $3)
-		ON CONFLICT (user_id, team_id) DO UPDATE SET role = EXCLUDED.role
-	`
-
-	_, err := s.DB.Exec(ctx, query, userID, teamID, role)
+func queryRows[T any](ctx context.Context, db *pgxpool.Pool, sql string, args ...any) ([]T, error) {
+	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	return nil
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[T])
 }
 
-func (s *PgxStore) CreateUser(ctx context.Context, params CreateUserParams) (int, error) {
-	const query = `
-		INSERT INTO users (email, password_hash)
-		VALUES ($1, $2)
-		ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash, updated_at = CURRENT_TIMESTAMP
-		RETURNING id
-	`
-
-	var id int
-	if err := s.DB.QueryRow(ctx, query, params.Email, params.PasswordHash).Scan(&id); err != nil {
-		return 0, err
+// notFound also covers a row that points at something that does not exist, such as an unknown team.
+func notFound(err error) error {
+	var e *pgconn.PgError
+	if errors.Is(err, pgx.ErrNoRows) || (errors.As(err, &e) && e.Code == "23503") {
+		return ErrNotFound
 	}
-	return id, nil
-}
-
-func (s *PgxStore) DeleteNotebook(ctx context.Context, notebookID int) error {
-	const query = `DELETE FROM notebooks WHERE id = $1`
-	_, err := s.DB.Exec(ctx, query, notebookID)
 	return err
 }
 
-func (s *PgxStore) DeleteNotebookRevision(ctx context.Context, revisionID int) error {
-	const query = `DELETE FROM notebook_revisions WHERE id = $1`
-	_, err := s.DB.Exec(ctx, query, revisionID)
+func uniqueError(err error, name string, target error) error {
+	var e *pgconn.PgError
+	if errors.As(err, &e) && e.Code == "23505" && e.ConstraintName == name {
+		return target
+	}
 	return err
 }
 
-func (s *PgxStore) CreateNotebookRevision(ctx context.Context, params CreateNotebookRevisionParams) (int, error) {
-	const query = `
-		INSERT INTO notebook_revisions (notebook_id, author_id, title, body, status, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-		RETURNING id
-	`
-
-	var newID int
-	err := s.DB.QueryRow(ctx, query, params.DocumentID, params.AuthorID, params.Title, params.Body, params.Status).Scan(&newID)
-	if err != nil {
-		return 0, err
-	}
-	return newID, nil
-}
-
-func (s *PgxStore) ListNotebookRevisions(ctx context.Context, notebookID int) ([]NotebookRevision, error) {
-	const query = `
-		SELECT nr.id, nr.notebook_id, nr.author_id, nr.title, nr.body, nr.status,
-		       COALESCE(a.note, '') AS review_note, nr.created_at, nr.updated_at
-		FROM notebook_revisions nr
-		LEFT JOIN approvals a ON a.notebook_revision_id = nr.id
-		WHERE nr.notebook_id = $1
-		ORDER BY nr.created_at DESC
-	`
-
-	rows, err := s.DB.Query(ctx, query, notebookID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var revisions []NotebookRevision
-	for rows.Next() {
-		var rev NotebookRevision
-		err := rows.Scan(&rev.ID, &rev.NotebookID, &rev.AuthorID, &rev.Title, &rev.Body, &rev.Status, &rev.ReviewNote, &rev.CreatedAt, &rev.UpdatedAt)
-		if err != nil {
-			return nil, err
-		}
-		revisions = append(revisions, rev)
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	return revisions, err
-}
-
-func (s *PgxStore) CreateTag(ctx context.Context, name string) (int, error) {
-	query := `
-        INSERT INTO tags (name) VALUES ($1) 
-        ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name 
-        RETURNING id`
-
-	var id int
-	err := s.DB.QueryRow(ctx, query, name).Scan(&id)
-	if err != nil {
-		return 0, err
-	}
-
-	return id, nil
-}
-
-func (s *PgxStore) AttachTag(ctx context.Context, notebookID, tagID int) error {
-	query := `
-        INSERT INTO notebook_tags (notebook_id, tag_id) VALUES ($1, $2) 
-        ON CONFLICT (notebook_id, tag_id) DO NOTHING`
-
-	_, err := s.DB.Exec(ctx, query, notebookID, tagID)
-	return err
-}
-
-func (s *PgxStore) ListNotebookTags(ctx context.Context, notebookID int) ([]Tag, error) {
-	query := `
-        SELECT t.id, t.name 
-        FROM tags t 
-        JOIN notebook_tags nt ON t.id = nt.tag_id 
-        WHERE nt.notebook_id = $1 
-        ORDER BY t.name ASC`
-
-	rows, err := s.DB.Query(ctx, query, notebookID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var tags []Tag
-	for rows.Next() {
-		var t Tag
-		err := rows.Scan(&t.ID, &t.Name)
-		if err != nil {
-			return nil, err
-		}
-		tags = append(tags, t)
-	}
-
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	return tags, nil
-}
-
-func (s *PgxStore) GetUserByEmail(ctx context.Context, email string) (User, error) {
-	const query = `
-		SELECT u.id, u.email, u.password_hash, COALESCE(m.role, 'member')
-		FROM users u
-		LEFT JOIN memberships m ON m.user_id = u.id
-		WHERE u.email = $1
-		ORDER BY
-			CASE m.role
-				WHEN 'admin' THEN 1
-				WHEN 'reviewer' THEN 2
-				ELSE 3
-			END
-		LIMIT 1
-	`
-	return scanUser(s.DB.QueryRow(ctx, query, email))
+func (s *PgxStore) CheckPassword(u User, password string) bool {
+	return bcrypt.CompareHashAndPassword(u.PasswordHash, []byte(password)) == nil && len(password) <= 72
 }
 
 func (s *PgxStore) GetUser(ctx context.Context, id int) (User, error) {
-	const query = `
-		SELECT u.id, u.email, u.password_hash, COALESCE(m.role, 'member')
-		FROM users u
-		LEFT JOIN memberships m ON m.user_id = u.id
-		WHERE u.id = $1
-		ORDER BY
-			CASE m.role
-				WHEN 'admin' THEN 1
-				WHEN 'reviewer' THEN 2
-				ELSE 3
-			END
-		LIMIT 1
-	`
-	return scanUser(s.DB.QueryRow(ctx, query, id))
+	return loadUser(s.DB.QueryRow(ctx, userSQL+" WHERE u.id=$1", id))
 }
 
-func (s *PgxStore) CheckPassword(user User, password string) bool {
-	return bcrypt.CompareHashAndPassword(user.PasswordHash, []byte(password)) == nil
+func (s *PgxStore) GetUserByEmail(ctx context.Context, email string) (User, error) {
+	// Older accounts may have capitals in their stored address.
+	return loadUser(s.DB.QueryRow(ctx, userSQL+" WHERE LOWER(u.email)=$1 ORDER BY u.email=$1 DESC LIMIT 1", strings.ToLower(strings.TrimSpace(email))))
 }
 
-func (s *PgxStore) ListNotebooks(ctx context.Context) ([]Notebook, error) {
-	const query = `
-		SELECT id, title, content, slug, visibility, is_published, created_at, updated_at
-		FROM notebooks
-		ORDER BY created_at DESC
-	`
+const userSQL = `SELECT u.id, u.email, u.password_hash,
+		COALESCE((SELECT JSONB_AGG(JSONB_BUILD_OBJECT('TeamID', t.id, 'TeamName', t.name, 'Role', m.role) ORDER BY m.created_at, t.id)
+		FROM memberships m JOIN teams t ON t.id = m.team_id WHERE m.user_id = u.id), '[]')
+		FROM users u`
 
-	rows, err := s.DB.Query(ctx, query)
+func loadUser(row pgx.Row) (User, error) {
+	u := User{Role: "member"}
+	if err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.Teams); err != nil {
+		return User{}, notFound(err)
+	}
+	for _, m := range u.Teams {
+		if m.Role == "admin" || m.Role == "reviewer" && u.Role == "member" {
+			u.Role = m.Role
+		}
+	}
+	return u, nil
+}
+
+func (s *PgxStore) ListTeamsWithMembers(ctx context.Context) ([]TeamWithMembers, error) {
+	rows, err := s.DB.Query(ctx, `SELECT t.id, t.name, t.created_at, t.updated_at,
+		COALESCE(JSONB_AGG(JSONB_BUILD_OBJECT('UserID', u.id, 'Email', u.email, 'Role', m.role) ORDER BY u.email)
+		FILTER(WHERE u.id IS NOT NULL), '[]')
+		FROM teams t LEFT JOIN memberships m ON m.team_id = t.id LEFT JOIN users u ON u.id = m.user_id
+		GROUP BY t.id ORDER BY t.name`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	notebooks := []Notebook{}
-	for rows.Next() {
-		var notebook Notebook
-		var slug, visibility *string
-		if err := rows.Scan(&notebook.ID, &notebook.Title, &notebook.Content, &slug, &visibility, &notebook.IsPublished, &notebook.CreatedAt, &notebook.UpdatedAt); err != nil {
-			return nil, err
-		}
-		if slug != nil {
-			notebook.Slug = *slug
-		}
-		if visibility != nil {
-			notebook.Visibility = *visibility
-		}
-		notebooks = append(notebooks, notebook)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	return notebooks, nil
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (TeamWithMembers, error) {
+		var t TeamWithMembers
+		err := row.Scan(&t.ID, &t.Name, &t.CreatedAt, &t.UpdatedAt, &t.Members)
+		return t, err
+	})
 }
 
-func (s *PgxStore) SearchNotebooks(ctx context.Context, queryText string) ([]Notebook, error) {
-	const query = `
-		SELECT id, title, content, slug, visibility, is_published, created_at, updated_at
-		FROM notebooks
-		WHERE title ILIKE '%' || $1 || '%'
-		   OR content ILIKE '%' || $1 || '%'
-		   OR slug ILIKE '%' || $1 || '%'
-		   OR EXISTS (
-				SELECT 1
-				FROM notebook_tags nt
-				JOIN tags t ON t.id = nt.tag_id
-				WHERE nt.notebook_id = notebooks.id
-				  AND t.name ILIKE '%' || $1 || '%'
-		   )
-		ORDER BY created_at DESC
-	`
+func marshalAuditDetails(details map[string]any) ([]byte, error) {
+	if details == nil {
+		details = map[string]any{}
+	}
+	return json.Marshal(details)
+}
 
-	rows, err := s.DB.Query(ctx, query, queryText)
+type executor interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func audit(ctx context.Context, db executor, actor int, event, entity string, id int, details map[string]any) error {
+	raw, err := marshalAuditDetails(details)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer rows.Close()
-
-	notebooks := []Notebook{}
-	for rows.Next() {
-		var notebook Notebook
-		var slug, visibility *string
-		if err := rows.Scan(&notebook.ID, &notebook.Title, &notebook.Content, &slug, &visibility, &notebook.IsPublished, &notebook.CreatedAt, &notebook.UpdatedAt); err != nil {
-			return nil, err
-		}
-		if slug != nil {
-			notebook.Slug = *slug
-		}
-		if visibility != nil {
-			notebook.Visibility = *visibility
-		}
-		notebooks = append(notebooks, notebook)
-	}
-
-	return notebooks, rows.Err()
+	_, err = db.Exec(ctx, `INSERT INTO audit_events(actor_id, event_type, entity_type, entity_id, details)
+		VALUES($1, $2, $3, $4, $5)`, actor, event, entity, id, raw)
+	return err
 }
 
-func (s *PgxStore) NotebookView(ctx context.Context, id int) ([]Notebook, error) {
-	const query = `
-		SELECT id, title, content, slug, visibility, is_published, created_at, updated_at
-		FROM notebooks
-		WHERE id = $1
-	`
-
-	row := s.DB.QueryRow(ctx, query, id)
-	var notebook Notebook
-	var slug, visibility *string
-	if err := row.Scan(&notebook.ID, &notebook.Title, &notebook.Content, &slug, &visibility, &notebook.IsPublished, &notebook.CreatedAt, &notebook.UpdatedAt); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, err
-		}
-		return nil, err
-	}
-	if slug != nil {
-		notebook.Slug = *slug
-	}
-	if visibility != nil {
-		notebook.Visibility = *visibility
-	}
-
-	return []Notebook{notebook}, nil
+func (s *PgxStore) InsertAuditLog(ctx context.Context, p InsertAuditLogParams) error {
+	return audit(ctx, s.DB, p.UserID, p.Action, p.EntityType, p.EntityID, p.Details)
 }
 
-func (s *PgxStore) CreateDraft(ctx context.Context, params CreateDraftParams) (int, error) {
-	const query = `
-		INSERT INTO notebooks (title, content, slug, visibility, is_published, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, false, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-		RETURNING id
-	`
-
+func insertUser(ctx context.Context, tx pgx.Tx, p CreateUserParams) (int, error) {
 	var id int
-	if err := s.DB.QueryRow(ctx, query, params.Title, params.Body, params.Slug, params.Visibility).Scan(&id); err != nil {
-		return 0, err
-	}
-
-	return id, nil
+	err := tx.QueryRow(ctx, `INSERT INTO users(email, password_hash) VALUES($1, $2) RETURNING id`, strings.ToLower(strings.TrimSpace(p.Email)), p.PasswordHash).Scan(&id)
+	return id, uniqueError(err, "users_email_key", ErrDuplicateEmail)
 }
 
-func (s *PgxStore) UpdateDraft(ctx context.Context, params UpdateDraftParams) (revisionID int, err error) {
-	tx, err := s.DB.Begin(ctx)
-	if err != nil {
-		return 0, err
+func (s *PgxStore) OnboardMemberTx(ctx context.Context, actor User, p CreateUserParams, teamID int, role string) (int, error) {
+	if actor.Role != "admin" {
+		return 0, ErrForbidden
 	}
-	defer func() {
-		rollbackErr := tx.Rollback(ctx)
-		if rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
-			err = errors.Join(err, rollbackErr)
-		}
-	}()
-
-	const updateNotebookQuery = `
-		UPDATE notebooks
-		SET title = $1, content = $2, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $3
-	`
-	if _, err = tx.Exec(ctx, updateNotebookQuery, params.Title, params.Body, params.NotebookID); err != nil {
-		return 0, err
-	}
-
-	const insertRevisionQuery = `
-		INSERT INTO notebook_revisions (notebook_id, author_id, title, body, status, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, 'draft', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-		RETURNING id
-	`
-	if err = tx.QueryRow(ctx, insertRevisionQuery, params.NotebookID, params.AuthorID, params.Title, params.Body).Scan(&revisionID); err != nil {
-		return 0, err
-	}
-
-	if err = tx.Commit(ctx); err != nil {
-		return 0, err
-	}
-	return revisionID, nil
-}
-
-func (s *PgxStore) ListRecentDrafts(ctx context.Context, authorID int) ([]NotebookRevision, error) {
-	const query = `
-		SELECT nr.id, nr.notebook_id, nr.author_id, nr.title, nr.body, nr.status,
-		       COALESCE(a.note, '') AS review_note, nr.created_at, nr.updated_at
-		FROM notebook_revisions nr
-		LEFT JOIN approvals a ON a.notebook_revision_id = nr.id
-		WHERE nr.author_id = $1 AND nr.id = (
-			SELECT id FROM notebook_revisions nr2
-			WHERE nr2.notebook_id = nr.notebook_id
-			ORDER BY nr2.updated_at DESC
-			LIMIT 1
-		)
-		ORDER BY nr.updated_at DESC
-		LIMIT 6
-	`
-
-	rows, err := s.DB.Query(ctx, query, authorID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var revisions []NotebookRevision
-	for rows.Next() {
-		var rev NotebookRevision
-		if err := rows.Scan(&rev.ID, &rev.NotebookID, &rev.AuthorID, &rev.Title, &rev.Body, &rev.Status, &rev.ReviewNote, &rev.CreatedAt, &rev.UpdatedAt); err != nil {
-			return nil, err
-		}
-		revisions = append(revisions, rev)
-	}
-	return revisions, rows.Err()
-}
-
-func (s *PgxStore) ListAuditEvents(ctx context.Context) ([]AuditEvent, error) {
-	const query = `
-		SELECT ae.id, COALESCE(ae.actor_id, 0), ae.event_type, ae.entity_type, ae.entity_id,
-			   COALESCE(u.email, ''), COALESCE(ae.details::text, ''), ae.created_at
-		FROM audit_events ae
-		LEFT JOIN users u ON ae.actor_id = u.id
-		ORDER BY ae.created_at DESC
-		LIMIT 100
-	`
-
-	rows, err := s.DB.Query(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var events []AuditEvent
-	for rows.Next() {
-		var event AuditEvent
-		if err := rows.Scan(&event.ID, &event.ActorID, &event.EventType, &event.EntityType, &event.EntityID, &event.ActorEmail, &event.Details, &event.CreatedAt); err != nil {
-			return nil, err
-		}
-		events = append(events, event)
-	}
-	return events, rows.Err()
-}
-
-func scanUser(row pgx.Row) (User, error) {
-	var user User
-	if err := row.Scan(&user.ID, &user.Email, &user.PasswordHash, &user.Role); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return User{}, err
-		}
-		return User{}, err
-	}
-	return user, nil
-}
-
-func (s *PgxStore) InsertAuditLog(ctx context.Context, params InsertAuditLogParams) error {
-	const query = `
-		INSERT INTO audit_events (actor_id, event_type, entity_type, entity_id, details)
-		VALUES ($1, $2, $3, $4, $5::jsonb)
-	`
-
-	var details interface{}
-	if params.Details == "" {
-		details = nil
-	} else {
-		details = params.Details
-	}
-
-	_, err := s.DB.Exec(ctx, query, params.UserID, params.Action, params.EntityType, params.EntityID, details)
-	return err
-}
-func (s *PgxStore) ApproveRevisionTx(ctx context.Context, revisionID, notebookID, reviewerID int, note string) (err error) {
-	tx, err := s.DB.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		rollbackErr := tx.Rollback(ctx)
-		if rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
-			err = errors.Join(err, rollbackErr)
-		}
-	}()
-
-	const updateRevisionQuery = `
-		UPDATE notebook_revisions
-		SET status = 'approved', updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1
-	`
-	_, err = tx.Exec(ctx, updateRevisionQuery, revisionID)
-	if err != nil {
-		return err
-	}
-
-	const updateNotebookQuery = `
-		UPDATE notebooks
-		SET current_published_revision_id = $1,
-			title = nr.title,
-			content = nr.body,
-			is_published = true,
-			updated_at = CURRENT_TIMESTAMP
-		FROM notebook_revisions nr
-		WHERE notebooks.id = $2
-		  AND nr.id = $1
-	`
-	_, err = tx.Exec(ctx, updateNotebookQuery, revisionID, notebookID)
-	if err != nil {
-		return err
-	}
-
-	const auditQuery = `
-		INSERT INTO audit_events (actor_id, event_type, entity_type, entity_id, details, created_at)
-		VALUES ($1, $2, $3, $4, $5::jsonb, CURRENT_TIMESTAMP)
-	`
-	var details interface{}
-	if note == "" {
-		details = nil
-	} else {
-		details = fmt.Sprintf(`{"note": %q}`, note)
-	}
-	_, err = tx.Exec(ctx, auditQuery, reviewerID, "revision_approved", "notebook_revision", revisionID, details)
-	if err != nil {
-		return err
-	}
-
-	const approvalQuery = `
-		INSERT INTO approvals (notebook_revision_id, reviewer_id, decision, note, created_at)
-		VALUES ($1, $2, 'approved', $3, CURRENT_TIMESTAMP)
-	`
-	_, err = tx.Exec(ctx, approvalQuery, revisionID, reviewerID, note)
-	if err != nil {
-		return err
-	}
-
-	err = tx.Commit(ctx)
-	return err
-}
-
-func (s *PgxStore) RejectRevisionTx(ctx context.Context, revisionID, reviewerID int, note string) (err error) {
-	tx, err := s.DB.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		rollbackErr := tx.Rollback(ctx)
-		if rollbackErr != nil && !errors.Is(rollbackErr, pgx.ErrTxClosed) {
-			err = errors.Join(err, rollbackErr)
-		}
-	}()
-
-	const updateRevisionQuery = `
-		UPDATE notebook_revisions
-		SET status = 'rejected', updated_at = CURRENT_TIMESTAMP
-		WHERE id = $1
-	`
-	_, err = tx.Exec(ctx, updateRevisionQuery, revisionID)
-	if err != nil {
-		return err
-	}
-
-	const approvalQuery = `
-		INSERT INTO approvals (notebook_revision_id, reviewer_id, decision, note, created_at)
-		VALUES ($1, $2, 'rejected', $3, CURRENT_TIMESTAMP)
-	`
-	_, err = tx.Exec(ctx, approvalQuery, revisionID, reviewerID, note)
-	if err != nil {
-		return err
-	}
-
-	const auditQuery = `
-		INSERT INTO audit_events (actor_id, event_type, entity_type, entity_id, details, created_at)
-		VALUES ($1, 'revision_rejected', 'notebook_revision', $2, $3::jsonb, CURRENT_TIMESTAMP)
-	`
-	var details interface{}
-	if note == "" {
-		details = nil
-	} else {
-		details = fmt.Sprintf(`{"note": %q}`, note)
-	}
-	_, err = tx.Exec(ctx, auditQuery, reviewerID, revisionID, details)
-	if err != nil {
-		return err
-	}
-
-	err = tx.Commit(ctx)
-	return err
-}
-
-func (s *PgxStore) ListSubmittedRevisions(ctx context.Context) ([]NotebookRevision, error) {
-	const query = `
-		SELECT id, notebook_id, author_id, title, body, status, created_at, updated_at
-		FROM notebook_revisions
-		WHERE status = 'submitted'
-		ORDER BY created_at ASC
-	`
-
-	rows, err := s.DB.Query(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var revisions []NotebookRevision
-	for rows.Next() {
-		var rev NotebookRevision
-		err := rows.Scan(&rev.ID, &rev.NotebookID, &rev.AuthorID, &rev.Title, &rev.Body, &rev.Status, &rev.CreatedAt, &rev.UpdatedAt)
+	var id int
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var err error
+		id, err = insertUser(ctx, tx, p)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		revisions = append(revisions, rev)
-	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	return revisions, nil
+		if _, err = tx.Exec(ctx, "INSERT INTO memberships(user_id,team_id,role) VALUES($1,$2,$3)", id, teamID, role); err != nil {
+			return notFound(err)
+		}
+		return audit(ctx, tx, actor.ID, "member_onboarded", "user", id, map[string]any{"email": p.Email, "team_id": teamID, "role": role})
+	})
+	return id, err
 }
 
-func (s *PgxStore) UpdateRevisionStatus(ctx context.Context, params UpdateRevisionStatusParams) error {
-	const query = `
-		UPDATE notebook_revisions
-		SET status = $1, updated_at = CURRENT_TIMESTAMP
-		WHERE id = $2
-	`
-
-	_, err := s.DB.Exec(ctx, query, params.Status, params.ID)
-	return err
-}
-
-func (s *PgxStore) CreateModerationFlag(ctx context.Context, params CreateModerationFlagParams) (int, error) {
-	const query = `
-		INSERT INTO moderation_flags (notebook_id, moderator_id, reason, created_at)
-		VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
-		RETURNING id
-	`
-
+func (s *PgxStore) CreateTeamTx(ctx context.Context, actor User, name string) (int, error) {
+	if actor.Role != "admin" {
+		return 0, ErrForbidden
+	}
 	var id int
-	err := s.DB.QueryRow(ctx, query, params.NotebookID, params.ModeratorID, params.Reason).Scan(&id)
-	if err != nil {
-		return 0, err
-	}
-	return id, nil
-}
-
-func (s *PgxStore) ListModerationFlags(ctx context.Context) ([]ModerationFlag, error) {
-	const query = `
-		SELECT id, notebook_id, COALESCE(moderator_id, 0), reason, resolved_at, created_at
-		FROM moderation_flags
-		ORDER BY resolved_at NULLS FIRST, created_at DESC
-		LIMIT 100
-	`
-
-	rows, err := s.DB.Query(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var flags []ModerationFlag
-	for rows.Next() {
-		var flag ModerationFlag
-		if err := rows.Scan(&flag.ID, &flag.NotebookID, &flag.ModeratorID, &flag.Reason, &flag.ResolvedAt, &flag.CreatedAt); err != nil {
-			return nil, err
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, "INSERT INTO teams(name) VALUES($1) RETURNING id", name).Scan(&id); err != nil {
+			return uniqueError(err, "teams_name_key", ErrDuplicateTeam)
 		}
-		flags = append(flags, flag)
-	}
-	return flags, rows.Err()
+		return audit(ctx, tx, actor.ID, "team_created", "team", id, map[string]any{"name": name})
+	})
+	return id, err
 }
 
-func (s *PgxStore) ResolveModerationFlag(ctx context.Context, id int) error {
-	const query = `
-		UPDATE moderation_flags
-		SET resolved_at = CURRENT_TIMESTAMP
-		WHERE id = $1
-	`
+func lockNotebook(ctx context.Context, tx pgx.Tx, id int) (Notebook, error) {
+	var n Notebook
+	err := tx.QueryRow(ctx, `SELECT id, COALESCE(owner_id, 0), COALESCE(team_id, 0), visibility, is_published, title, content,
+		COALESCE((SELECT status FROM notebook_revisions WHERE notebook_id = notebooks.id ORDER BY created_at DESC, id DESC LIMIT 1), '')
+		FROM notebooks WHERE id = $1 FOR UPDATE`, id).Scan(&n.ID, &n.OwnerID, &n.TeamID, &n.Visibility, &n.IsPublished, &n.Title, &n.Content, &n.LatestStatus)
+	return n, notFound(err)
+}
 
-	_, err := s.DB.Exec(ctx, query, id)
+// cleanTags also sorts, so that concurrent notebook edits lock shared tags in the same order.
+func cleanTags(tags []string) []string {
+	names := make([]string, 0, len(tags))
+	for _, raw := range tags {
+		if name := strings.ToLower(strings.TrimSpace(raw)); name != "" {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// syncTags makes names, which cleanTags returned, the tags that readers see and search.
+func syncTags(ctx context.Context, tx pgx.Tx, id int, names []string) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM notebook_tags nt USING tags t
+		WHERE nt.tag_id = t.id AND nt.notebook_id = $1 AND NOT(t.name = ANY($2::text[]))`, id, names); err != nil {
+		return err
+	}
+	for _, name := range names {
+		_, err := tx.Exec(ctx, `WITH tag AS (INSERT INTO tags(name) VALUES($1)
+		ON CONFLICT(name) DO UPDATE SET name = excluded.name RETURNING id)
+		INSERT INTO notebook_tags(notebook_id, tag_id) SELECT $2, id FROM tag ON CONFLICT DO NOTHING`, name, id)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func insertDraft(ctx context.Context, tx pgx.Tx, id, author int, title, body string, tags []string) (int, error) {
+	var rev int
+	err := tx.QueryRow(ctx, `INSERT INTO notebook_revisions(notebook_id, author_id, title, body, tags)
+		VALUES($1, $2, $3, $4, $5) RETURNING id`, id, author, title, body, tags).Scan(&rev)
+	return rev, uniqueError(err, "idx_revisions_one_wip_per_notebook", ErrActiveRevisionExists)
+}
+
+func (s *PgxStore) CreateDraftTx(ctx context.Context, u User, p CreateDraftParams) (int, error) {
+	if (p.Visibility == "team" && p.TeamID <= 0) || (p.TeamID != 0 && u.Role != "admin" && !u.HasTeam(p.TeamID)) {
+		return 0, ErrForbidden
+	}
+	tags := cleanTags(p.Tags)
+	var id int
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `INSERT INTO notebooks(owner_id, team_id, title, content, slug, visibility, is_published)
+		VALUES($1, NULLIF($2::bigint, 0), $3, $4, $5, $6, false) RETURNING id`, u.ID, p.TeamID, p.Title, p.Body, p.Slug, p.Visibility).Scan(&id)
+		if err != nil {
+			return notFound(uniqueError(err, "notebooks_slug_key", ErrDuplicateSlug))
+		}
+		rev, err := insertDraft(ctx, tx, id, u.ID, p.Title, p.Body, tags)
+		if err != nil {
+			return err
+		}
+		if err = syncTags(ctx, tx, id, tags); err != nil {
+			return err
+		}
+		return audit(ctx, tx, u.ID, "draft_created", "notebook", id, map[string]any{"title": p.Title, "revision_id": rev})
+	})
+	return id, err
+}
+
+func (s *PgxStore) UpdateDraftTx(ctx context.Context, u User, p UpdateDraftParams) (int, error) {
+	tags := cleanTags(p.Tags)
+	var rev int
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		n, err := lockNotebook(ctx, tx, p.NotebookID)
+		if err != nil {
+			return err
+		}
+		if !u.CanEditNotebook(n) {
+			return ErrForbidden
+		}
+		err = tx.QueryRow(ctx, `UPDATE notebook_revisions SET title = $2, body = $3, tags = $4, updated_at = NOW()
+		WHERE id = (SELECT id FROM notebook_revisions WHERE notebook_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1)
+		AND status = 'draft' RETURNING id`, n.ID, p.Title, p.Body, tags).Scan(&rev)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrInvalidTransition
+		}
+		if err != nil {
+			return err
+		}
+		if !n.IsPublished {
+			if _, err = tx.Exec(ctx, "UPDATE notebooks SET title=$2,content=$3,updated_at=now() WHERE id=$1", n.ID, p.Title, p.Body); err != nil {
+				return err
+			}
+			if err = syncTags(ctx, tx, n.ID, tags); err != nil {
+				return err
+			}
+		}
+		return audit(ctx, tx, u.ID, "draft_updated", "notebook_revision", rev, map[string]any{"title": p.Title, "notebook_id": n.ID})
+	})
+	return rev, err
+}
+
+func (s *PgxStore) StartNewDraftTx(ctx context.Context, id int, u User, source int, title, body string) (int, error) {
+	var rev int
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		n, err := lockNotebook(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if !u.CanEditNotebook(n) {
+			return ErrForbidden
+		}
+		var active bool
+		if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM notebook_revisions WHERE notebook_id = $1 AND status IN ('draft', 'submitted'))`, id).Scan(&active); err != nil {
+			return err
+		}
+		if active {
+			return ErrActiveRevisionExists
+		}
+		var tags []string
+		if source != 0 {
+			err = tx.QueryRow(ctx, "SELECT title, body, tags FROM notebook_revisions WHERE notebook_id=$1 AND id=$2", id, source).Scan(&title, &body, &tags)
+		} else {
+			if title == "" && body == "" {
+				title, body = n.Title, n.Content
+			}
+			err = tx.QueryRow(ctx, `SELECT ARRAY(SELECT t.name FROM notebook_tags nt JOIN tags t ON t.id = nt.tag_id
+			WHERE nt.notebook_id = $1 ORDER BY t.name)`, id).Scan(&tags)
+		}
+		if err != nil {
+			return notFound(err)
+		}
+		rev, err = insertDraft(ctx, tx, id, u.ID, title, body, tags)
+		if err != nil {
+			return err
+		}
+		return audit(ctx, tx, u.ID, "draft_created", "notebook_revision", rev, map[string]any{"notebook_id": id, "source_revision_id": source})
+	})
+	return rev, err
+}
+
+func (s *PgxStore) SubmitRevisionTx(ctx context.Context, id int, u User, message string) error {
+	return s.transition(ctx, id, u, "submitted", message)
+}
+
+func (s *PgxStore) ApproveRevisionTx(ctx context.Context, id int, u User, note string) error {
+	return s.transition(ctx, id, u, "approved", note)
+}
+
+func (s *PgxStore) RejectRevisionTx(ctx context.Context, id int, u User, note string) error {
+	return s.transition(ctx, id, u, "rejected", note)
+}
+
+func (s *PgxStore) transition(ctx context.Context, id int, u User, status, note string) error {
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var notebookID int
+		if err := tx.QueryRow(ctx, "SELECT notebook_id FROM notebook_revisions WHERE id=$1", id).Scan(&notebookID); err != nil {
+			return notFound(err)
+		}
+		n, err := lockNotebook(ctx, tx, notebookID)
+		if err != nil {
+			return err
+		}
+		var r NotebookRevision
+		err = tx.QueryRow(ctx, `SELECT status, title, body, tags FROM notebook_revisions
+		WHERE id = $1 AND notebook_id = $2 FOR UPDATE`, id, n.ID).Scan(&r.Status, &r.Title, &r.Body, &r.Tags)
+		if err != nil {
+			return notFound(err)
+		}
+		details := map[string]any{"notebook_id": n.ID}
+		if status == "submitted" {
+			if !u.CanEditNotebook(n) {
+				return ErrForbidden
+			}
+			if r.Status != "draft" {
+				return ErrInvalidTransition
+			}
+			if _, err = tx.Exec(ctx, "UPDATE notebook_revisions SET message = $2 WHERE id = $1", id, note); err != nil {
+				return err
+			}
+			details["message"] = note
+		} else {
+			wrote, err := wroteRevision(ctx, tx, u.ID, id)
+			if err != nil {
+				return err
+			}
+			if wrote {
+				return ErrSelfApproval
+			}
+			if !u.CanReviewTeam(n.TeamID, n.Visibility) {
+				return ErrForbidden
+			}
+			if r.Status != "submitted" {
+				return ErrInvalidTransition
+			}
+			if err = recordDecision(ctx, tx, n.ID, id, u.ID, status, note, r); err != nil {
+				return err
+			}
+			details["note"] = note
+		}
+		if _, err = tx.Exec(ctx, "UPDATE notebook_revisions SET status=$2,updated_at=now() WHERE id=$1", id, status); err != nil {
+			return err
+		}
+		return audit(ctx, tx, u.ID, "revision_"+status, "notebook_revision", id, details)
+	})
+}
+
+func recordDecision(ctx context.Context, tx pgx.Tx, notebookID, id, reviewer int, status, note string, r NotebookRevision) error {
+	if status == "approved" {
+		_, err := tx.Exec(ctx, `UPDATE notebooks SET title = $2, content = $3, is_published = true,
+		current_published_revision_id = $4, updated_at = NOW() WHERE id = $1`, notebookID, r.Title, r.Body, id)
+		if err != nil {
+			return err
+		}
+		if err = syncTags(ctx, tx, notebookID, r.Tags); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO approvals(notebook_revision_id, reviewer_id, decision, note)
+		VALUES($1, $2, $3, $4)`, id, reviewer, status, note)
 	return err
+}
+
+func (s *PgxStore) DeleteNotebookTx(ctx context.Context, id int, u User) error {
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		n, err := lockNotebook(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if !u.CanEditNotebook(n) {
+			return ErrForbidden
+		}
+		if u.Role != "admin" {
+			var rev int
+			var status string
+			err = tx.QueryRow(ctx, `SELECT id, status FROM notebook_revisions WHERE notebook_id = $1
+		ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE`, id).Scan(&rev, &status)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrForbidden
+			}
+			if err != nil {
+				return err
+			}
+			if status != "draft" && (!n.IsPublished || status != "submitted") {
+				return ErrForbidden
+			}
+			if n.IsPublished {
+				if _, err = tx.Exec(ctx, "DELETE FROM notebook_revisions WHERE id=$1", rev); err != nil {
+					return err
+				}
+				return audit(ctx, tx, u.ID, "draft_deleted", "notebook_revision", rev, map[string]any{"notebook_id": id})
+			}
+		}
+		if _, err = tx.Exec(ctx, "DELETE FROM notebooks WHERE id=$1", id); err != nil {
+			return err
+		}
+		return audit(ctx, tx, u.ID, "notebook_deleted", "notebook", id, map[string]any{"title": n.Title})
+	})
 }

@@ -4,6 +4,7 @@
 package validator
 
 import (
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -64,3 +65,11 @@ func MinChars(value string, n int) bool {
 func PositiveInt(value int) bool {
 	return value > 0
 }
+
+var (
+	EmailRX = regexp.MustCompile("^[a-zA-Z0-9.!#$%&'*+/=?^_\x60{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:[.][a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)+$")
+	SlugRX  = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+)
+
+func Matches(value string, rx *regexp.Regexp) bool { return rx.MatchString(value) }
+func MaxBytes(value string, n int) bool            { return len(value) <= n }

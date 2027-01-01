@@ -1,368 +1,279 @@
 package main
 
 import (
-	"fmt"
 	"net/http"
-	"strconv"
+	"slices"
 	"strings"
 
 	"github.com/SShogun/ControlPlane/internal/data"
 	"github.com/SShogun/ControlPlane/internal/validator"
-	"github.com/go-chi/chi/v5"
 )
 
-// notebookForm carries user input and validation state for notebook create/edit.
-type notebookForm struct {
-	Title      string
-	Slug       string
-	Visibility string
-	Body       string
-	Tags       string
-	validator.Validator
+type permissions struct {
+	CanEdit   bool `json:"canEdit"`
+	CanRevise bool `json:"canRevise"`
+	CanDelete bool `json:"canDelete"`
+	CanReview bool `json:"canReview"`
 }
 
-func (app *Application) notebookCreateForm(w http.ResponseWriter, r *http.Request) {
-	data := app.newTemplateData(r)
-	data.Form = notebookForm{}
-	app.render(w, r, http.StatusOK, "notebook-create.page.tmpl", data)
+type notebookDetail struct {
+	Notebook          data.Notebook          `json:"notebook"`
+	PublishedRevision *data.NotebookRevision `json:"publishedRevision"`
+	LatestRevision    *data.NotebookRevision `json:"latestRevision"`
+	Permissions       permissions            `json:"permissions"`
 }
 
-func (app *Application) notebookCreateSubmit(w http.ResponseWriter, r *http.Request) {
-	user := contextGetUser(r.Context())
-
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
+func (app *Application) getDashboard(w http.ResponseWriter, r *http.Request) error {
+	summary, err := app.store.GetDashboardSummary(r.Context(), *contextGetUser(r.Context()))
+	if err != nil {
+		return err
 	}
+	app.writeJSON(w, http.StatusOK, summary)
+	return nil
+}
 
-	form := notebookForm{
-		Title:      r.PostForm.Get("title"),
-		Slug:       r.PostForm.Get("slug"),
-		Visibility: r.PostForm.Get("visibility"),
-		Body:       r.PostForm.Get("body"),
-		Tags:       r.PostForm.Get("tags"),
+func (app *Application) getNotebooks(w http.ResponseWriter, r *http.Request) error {
+	query := r.URL.Query()
+	teamID, err := queryInt(r, "team_id", 0, 1, 1<<31)
+	if err != nil {
+		return err
 	}
-
-	form.Check(validator.NotBlank(form.Title), "title", "Title is required")
-	form.Check(validator.MaxChars(form.Title, 200), "title", "Title must be 200 characters or less")
-	form.Check(validator.NotBlank(form.Slug), "slug", "Slug is required")
-	form.Check(form.Visibility == "public" || form.Visibility == "team" || form.Visibility == "private", "visibility", "Invalid visibility")
-	form.Check(validator.MaxChars(form.Body, 50000), "body", "Body must be 50,000 characters or less")
-
-	if !form.Valid() {
-		td := app.newTemplateData(r)
-		td.Form = form
-		td.Errors = form.FieldErrors
-		app.render(w, r, http.StatusUnprocessableEntity, "notebook-create.page.tmpl", td)
-		return
-	}
-
-	id, err := app.store.CreateDraft(r.Context(), data.CreateDraftParams{
-		AuthorID:   user.ID,
-		Title:      form.Title,
-		Slug:       form.Slug,
-		Visibility: form.Visibility,
-		Body:       form.Body,
+	notebooks, err := app.store.SearchNotebooks(r.Context(), *contextGetUser(r.Context()), data.NotebookFilter{
+		Query:      strings.TrimSpace(query.Get("q")),
+		Status:     query.Get("status"),
+		Visibility: query.Get("visibility"),
+		Tag:        query.Get("tag"),
+		TeamID:     teamID,
 	})
 	if err != nil {
-		http.Error(w, "server error", http.StatusInternalServerError)
-		return
+		return err
 	}
-	_, err = app.store.CreateNotebookRevision(r.Context(), data.CreateNotebookRevisionParams{
-		DocumentID: id,
-		AuthorID:   user.ID,
-		Title:      form.Title,
-		Body:       form.Body,
-		Status:     "draft",
-	})
-	if err != nil {
-		http.Error(w, "server error", http.StatusInternalServerError)
-		return
-	}
-	if err := app.attachTagsFromInput(r, id, form.Tags); err != nil {
-		app.serverError(w, err)
-		return
-	}
-
-	// include title in audit details
-	app.logAuditEvent(r, "draft_created", "notebook", id, fmt.Sprintf(`{"title": %q}`, form.Title))
-	app.sessionManager.Put(r.Context(), "flash", "Draft Created")
-	http.Redirect(w, r, fmt.Sprintf("/notebooks/%d", id), http.StatusSeeOther)
+	app.writeJSON(w, http.StatusOK, map[string]any{"notebooks": notebooks})
+	return nil
 }
 
-func (app *Application) listNotebooks(w http.ResponseWriter, r *http.Request) {
-	notebooks, err := app.store.ListNotebooks(r.Context())
+// visibleNotebook answers 404 for a notebook the user may not see, so its existence stays hidden too.
+func (app *Application) visibleNotebook(r *http.Request) (data.Notebook, data.User, error) {
+	user := *contextGetUser(r.Context())
+	id, err := pathID(r, "id")
 	if err != nil {
-		http.Error(w, "server error", http.StatusInternalServerError)
-		return
+		return data.Notebook{}, user, err
 	}
-
-	viewData := app.newTemplateData(r)
-	viewData.Notebooks = notebooks
-	app.render(w, r, http.StatusOK, "notebooks.page.tmpl", viewData)
+	notebook, err := app.store.GetNotebook(r.Context(), id)
+	if err != nil {
+		return data.Notebook{}, user, err
+	}
+	if !user.CanViewNotebook(notebook) {
+		return data.Notebook{}, user, data.ErrNotFound
+	}
+	return notebook.ForViewer(user), user, nil
 }
 
-func (app *Application) notebookView(w http.ResponseWriter, r *http.Request) {
-	idStr := chi.URLParam(r, "id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil || !validator.PositiveInt(id) {
-		http.Error(w, "invalid id", http.StatusBadRequest)
-		return
-	}
-
-	revisions, err := app.store.ListNotebookRevisions(r.Context(), id)
+func (app *Application) getNotebook(w http.ResponseWriter, r *http.Request) error {
+	notebook, user, err := app.visibleNotebook(r)
 	if err != nil {
-		http.Error(w, "server error", http.StatusInternalServerError)
-		return
+		return err
 	}
-	if len(revisions) == 0 {
-		http.NotFound(w, r)
-		return
+	detail := notebookDetail{Notebook: notebook}
+	if notebook.CurrentPublishedRevisionID != 0 {
+		if detail.PublishedRevision, err = app.revision(r, notebook.CurrentPublishedRevisionID); err != nil {
+			return err
+		}
 	}
-
-	viewData := app.newTemplateData(r)
-	viewData.CurrentRevision = &revisions[0]
-	tags, err := app.store.ListNotebookTags(r.Context(), id)
-	if err != nil {
-		app.serverError(w, err)
-		return
+	if user.CanSeeLatest(notebook) && notebook.LatestRevisionID != 0 {
+		if detail.LatestRevision, err = app.revision(r, notebook.LatestRevisionID); err != nil {
+			return err
+		}
 	}
-	viewData.Tags = tags
-
-	app.render(w, r, http.StatusOK, "notebook-view.page.tmpl", viewData)
+	detail.Permissions = permissionsFor(user, notebook, detail.LatestRevision)
+	app.writeJSON(w, http.StatusOK, detail)
+	return nil
 }
 
-func (app *Application) notebookEditForm(w http.ResponseWriter, r *http.Request) {
-	idStr := chi.URLParam(r, "id")
-	id, err := strconv.Atoi(idStr)
-	if err != nil || !validator.PositiveInt(id) {
-		http.Error(w, "invalid id", http.StatusBadRequest)
-		return
-	}
-
-	revisions, err := app.store.ListNotebookRevisions(r.Context(), id)
+func (app *Application) revision(r *http.Request, id int) (*data.NotebookRevision, error) {
+	revision, err := app.store.GetRevision(r.Context(), id)
 	if err != nil {
-		app.serverError(w, err)
-		return
+		return nil, err
 	}
-	if len(revisions) == 0 {
-		http.NotFound(w, r)
-		return
-	}
+	return &revision, nil
+}
 
-	td := app.newTemplateData(r)
-	td.CurrentRevision = &revisions[0]
-	td.Form = notebookForm{
-		Title: revisions[0].Title,
-		Body:  revisions[0].Body,
+// permissionsFor tells the interface which buttons to show. The store decides again on every action.
+func permissionsFor(user data.User, n data.Notebook, latest *data.NotebookRevision) permissions {
+	edits := user.CanEditNotebook(n)
+	draft, submitted := n.LatestStatus == "draft", n.LatestStatus == "submitted"
+	return permissions{
+		CanEdit:   edits && draft,
+		CanRevise: edits && !draft && !submitted,
+		CanDelete: user.Role == "admin" || (edits && (draft || (n.IsPublished && submitted))),
+		CanReview: submitted && latest != nil && latest.AuthorID != user.ID && user.CanReviewTeam(n.TeamID, n.Visibility),
 	}
-	tags, err := app.store.ListNotebookTags(r.Context(), id)
-	if err != nil {
-		app.serverError(w, err)
-		return
-	}
-	tagNames := make([]string, 0, len(tags))
+}
+
+type notebookInput struct {
+	Title      string   `json:"title"`
+	Slug       string   `json:"slug"`
+	Visibility string   `json:"visibility"`
+	TeamID     int      `json:"teamId"`
+	Body       string   `json:"body"`
+	Tags       []string `json:"tags"`
+}
+
+func checkContent(v *validator.Validator, title, body string) {
+	v.Check(validator.NotBlank(title), "title", "Title is required.")
+	v.Check(validator.MaxChars(title, 200), "title", "Title must be 200 characters or less.")
+	v.Check(validator.MaxChars(body, 50_000), "body", "Body must be 50,000 characters or less.")
+}
+
+func checkTags(v *validator.Validator, tags []string) {
+	v.Check(len(tags) <= 10, "tags", "Use 10 tags or fewer.")
 	for _, tag := range tags {
-		tagNames = append(tagNames, tag.Name)
+		v.Check(validator.NotBlank(tag) && validator.MaxChars(tag, 40), "tags", "Each tag needs 1 to 40 characters.")
 	}
-	td.Form = notebookForm{
-		Title: revisions[0].Title,
-		Body:  revisions[0].Body,
-		Tags:  strings.Join(tagNames, ", "),
-	}
-	app.render(w, r, http.StatusOK, "notebook-edit.page.tmpl", td)
 }
 
-func (app *Application) notebookEditSubmit(w http.ResponseWriter, r *http.Request) {
-	user := contextGetUser(r.Context())
-	idStr := chi.URLParam(r, "id")
-	notebookID, err := strconv.Atoi(idStr)
-	if err != nil || !validator.PositiveInt(notebookID) {
-		http.Error(w, "invalid id", http.StatusBadRequest)
-		return
+func (app *Application) createNotebook(w http.ResponseWriter, r *http.Request) error {
+	var input notebookInput
+	if err := readJSON(w, r, &input); err != nil {
+		return err
 	}
-
-	// Check if the latest revision is a draft
-	revisions, err := app.store.ListNotebookRevisions(r.Context(), notebookID)
-	if err != nil {
-		app.serverError(w, err)
-		return
+	var v validator.Validator
+	checkContent(&v, input.Title, input.Body)
+	checkTags(&v, input.Tags)
+	v.Check(validator.Matches(input.Slug, validator.SlugRX) && validator.MaxChars(input.Slug, 100), "slug", "Use lowercase letters, numbers and single dashes.")
+	v.Check(slices.Contains([]string{"public", "team", "private"}, input.Visibility), "visibility", "Choose public, team or private.")
+	v.Check(input.Visibility != "team" || input.TeamID > 0, "teamId", "Choose a team.")
+	if err := invalid(&v); err != nil {
+		return err
 	}
-	if len(revisions) == 0 {
-		http.NotFound(w, r)
-		return
-	}
-	if revisions[0].Status != "draft" {
-		app.sessionManager.Put(r.Context(), "flash", "You can only edit draft revisions")
-		http.Redirect(w, r, fmt.Sprintf("/notebooks/%d", notebookID), http.StatusSeeOther)
-		return
-	}
-
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-
-	form := notebookForm{
-		Title: r.PostForm.Get("title"),
-		Body:  r.PostForm.Get("body"),
-		Tags:  r.PostForm.Get("tags"),
-	}
-	form.Check(validator.NotBlank(form.Title), "title", "Title is required")
-	form.Check(validator.MaxChars(form.Title, 200), "title", "Title must be 200 characters or less")
-	form.Check(validator.MaxChars(form.Body, 50000), "body", "Body must be 50,000 characters or less")
-
-	if !form.Valid() {
-		revisions, err := app.store.ListNotebookRevisions(r.Context(), notebookID)
-		if err != nil {
-			app.serverError(w, err)
-			return
-		}
-		td := app.newTemplateData(r)
-		if len(revisions) > 0 {
-			td.CurrentRevision = &revisions[0]
-		} else {
-			td.CurrentRevision = &data.NotebookRevision{NotebookID: notebookID}
-		}
-		td.Form = form
-		td.Errors = form.FieldErrors
-		app.render(w, r, http.StatusUnprocessableEntity, "notebook-edit.page.tmpl", td)
-		return
-	}
-
-	revisionID, err := app.store.UpdateDraft(r.Context(), data.UpdateDraftParams{
-		NotebookID: notebookID,
-		AuthorID:   user.ID,
-		Title:      form.Title,
-		Body:       form.Body,
+	user := *contextGetUser(r.Context())
+	id, err := app.store.CreateDraftTx(r.Context(), user, data.CreateDraftParams{
+		Title: strings.TrimSpace(input.Title), Slug: input.Slug, Visibility: input.Visibility,
+		Body: input.Body, TeamID: input.TeamID, Tags: input.Tags,
 	})
 	if err != nil {
-		app.serverError(w, err)
-		return
+		return err
 	}
-	if err := app.attachTagsFromInput(r, notebookID, form.Tags); err != nil {
-		app.serverError(w, err)
-		return
-	}
-
-	app.logAuditEvent(r, "draft_updated", "notebook_revision", revisionID, fmt.Sprintf(`{"title": %q}`, form.Title))
-	app.sessionManager.Put(r.Context(), "flash", "Draft updated")
-	http.Redirect(w, r, fmt.Sprintf("/notebooks/%d", notebookID), http.StatusSeeOther)
+	app.countEvent("draft_created")
+	app.writeJSON(w, http.StatusCreated, map[string]int{"id": id})
+	return nil
 }
 
-func (app *Application) notebookFlagSubmit(w http.ResponseWriter, r *http.Request) {
-	user := contextGetUser(r.Context())
-	idStr := chi.URLParam(r, "id")
-	notebookID, err := strconv.Atoi(idStr)
-	if err != nil || !validator.PositiveInt(notebookID) {
-		http.Error(w, "invalid id", http.StatusBadRequest)
-		return
+func (app *Application) updateDraft(w http.ResponseWriter, r *http.Request) error {
+	notebook, user, err := app.visibleNotebook(r)
+	if err != nil {
+		return err
 	}
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
+	var input struct {
+		Title string   `json:"title"`
+		Body  string   `json:"body"`
+		Tags  []string `json:"tags"`
 	}
-	reason := strings.TrimSpace(r.PostForm.Get("reason"))
-	if reason == "" {
-		app.sessionManager.Put(r.Context(), "flash", "A moderation reason is required.")
-		http.Redirect(w, r, fmt.Sprintf("/notebooks/%d", notebookID), http.StatusSeeOther)
-		return
+	if err := readJSON(w, r, &input); err != nil {
+		return err
 	}
-
-	flagID, err := app.store.CreateModerationFlag(r.Context(), data.CreateModerationFlagParams{
-		NotebookID:  notebookID,
-		ModeratorID: user.ID,
-		Reason:      reason,
+	var v validator.Validator
+	checkContent(&v, input.Title, input.Body)
+	checkTags(&v, input.Tags)
+	if err := invalid(&v); err != nil {
+		return err
+	}
+	revisionID, err := app.store.UpdateDraftTx(r.Context(), user, data.UpdateDraftParams{
+		NotebookID: notebook.ID, Title: strings.TrimSpace(input.Title), Body: input.Body, Tags: input.Tags,
 	})
 	if err != nil {
-		app.serverError(w, err)
-		return
+		return err
 	}
-
-	app.logAuditEvent(r, "moderation_flag_created", "moderation_flag", flagID, fmt.Sprintf(`{"reason": %q}`, reason))
-	app.sessionManager.Put(r.Context(), "flash", "Notebook flagged for moderation.")
-	http.Redirect(w, r, fmt.Sprintf("/notebooks/%d", notebookID), http.StatusSeeOther)
+	app.countEvent("draft_updated")
+	app.writeJSON(w, http.StatusOK, map[string]int{"revisionId": revisionID})
+	return nil
 }
 
-func (app *Application) notebookSubmitForApproval(w http.ResponseWriter, r *http.Request) {
-	idStr := chi.URLParam(r, "id")
-	notebookID, err := strconv.Atoi(idStr)
-	if err != nil || !validator.PositiveInt(notebookID) {
-		http.Error(w, "invalid id", http.StatusBadRequest)
-		return
-	}
-
-	revisions, err := app.store.ListNotebookRevisions(r.Context(), notebookID)
+// reviseNotebook opens a new draft from an older revision, or from the live text when no source is given.
+func (app *Application) reviseNotebook(w http.ResponseWriter, r *http.Request) error {
+	notebook, user, err := app.visibleNotebook(r)
 	if err != nil {
-		app.serverError(w, err)
-		return
+		return err
 	}
-	if len(revisions) == 0 {
-		http.NotFound(w, r)
-		return
+	var input struct {
+		SourceRevisionID int `json:"sourceRevisionId"`
 	}
-
-	revision := revisions[0]
-	if revision.Status != "draft" {
-		app.sessionManager.Put(r.Context(), "flash", "Only draft revisions can be submitted for approval.")
-		http.Redirect(w, r, fmt.Sprintf("/notebooks/%d", notebookID), http.StatusSeeOther)
-		return
+	if err := readJSON(w, r, &input); err != nil {
+		return err
 	}
-
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	msg := r.PostForm.Get("message")
-
-	err = app.store.UpdateRevisionStatus(r.Context(), data.UpdateRevisionStatusParams{
-		ID:     revision.ID,
-		Status: "submitted",
-	})
+	revisionID, err := app.store.StartNewDraftTx(r.Context(), notebook.ID, user, input.SourceRevisionID, "", "")
 	if err != nil {
-		app.serverError(w, err)
-		return
+		return err
 	}
-
-	app.logAuditEvent(r, "revision_submitted", "notebook_revision", revision.ID, fmt.Sprintf(`{"message": %q}`, msg))
-	app.sessionManager.Put(r.Context(), "flash", "Draft submitted for approval.")
-	http.Redirect(w, r, fmt.Sprintf("/notebooks/%d", notebookID), http.StatusSeeOther)
+	app.countEvent("draft_created")
+	app.writeJSON(w, http.StatusCreated, map[string]int{"revisionId": revisionID})
+	return nil
 }
 
-type searchForm struct {
-	Query string
+func (app *Application) submitDraft(w http.ResponseWriter, r *http.Request) error {
+	notebook, user, err := app.visibleNotebook(r)
+	if err != nil {
+		return err
+	}
+	note, err := readNote(w, r, "message", false)
+	if err != nil {
+		return err
+	}
+	if err := app.store.SubmitRevisionTx(r.Context(), notebook.LatestRevisionID, user, note); err != nil {
+		return err
+	}
+	app.countEvent("revision_submitted")
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
-func (app *Application) notebooksSearch(w http.ResponseWriter, r *http.Request) {
-	query := r.URL.Query().Get("q")
-	td := app.newTemplateData(r)
-	td.Form = searchForm{Query: query}
-
-	if query != "" {
-		notebooks, err := app.store.SearchNotebooks(r.Context(), query)
-		if err != nil {
-			app.serverError(w, err)
-			return
-		}
-		td.Notebooks = notebooks
+func (app *Application) deleteNotebook(w http.ResponseWriter, r *http.Request) error {
+	notebook, user, err := app.visibleNotebook(r)
+	if err != nil {
+		return err
 	}
-
-	app.render(w, r, http.StatusOK, "notebooks-search.page.tmpl", td)
+	if err := app.store.DeleteNotebookTx(r.Context(), notebook.ID, user); err != nil {
+		return err
+	}
+	app.countEvent("notebook_deleted")
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
-func (app *Application) attachTagsFromInput(r *http.Request, notebookID int, input string) error {
-	for _, rawTag := range strings.Split(input, ",") {
-		name := strings.ToLower(strings.TrimSpace(rawTag))
-		if name == "" {
-			continue
-		}
-		tagID, err := app.store.CreateTag(r.Context(), name)
-		if err != nil {
-			return err
-		}
-		if err := app.store.AttachTag(r.Context(), notebookID, tagID); err != nil {
-			return err
-		}
+func (app *Application) getRevisions(w http.ResponseWriter, r *http.Request) error {
+	notebook, user, err := app.visibleNotebook(r)
+	if err != nil {
+		return err
 	}
+	revisions, err := app.store.ListNotebookRevisions(r.Context(), notebook.ID)
+	if err != nil {
+		return err
+	}
+	reviews := user.CanReviewTeam(notebook.TeamID, notebook.Visibility)
+	hidden := func(revision data.NotebookRevision) bool {
+		if user.CanEditNotebook(notebook) || revision.Status == "approved" {
+			return false
+		}
+		return !reviews || revision.Status == "draft"
+	}
+	app.writeJSON(w, http.StatusOK, map[string]any{"revisions": slices.DeleteFunc(revisions, hidden)})
+	return nil
+}
+
+func (app *Application) flagNotebook(w http.ResponseWriter, r *http.Request) error {
+	notebook, user, err := app.visibleNotebook(r)
+	if err != nil {
+		return err
+	}
+	reason, err := readNote(w, r, "reason", true)
+	if err != nil {
+		return err
+	}
+	id, err := app.store.CreateModerationFlagTx(r.Context(), notebook.ID, user, reason)
+	if err != nil {
+		return err
+	}
+	app.countEvent("moderation_flag_created")
+	app.writeJSON(w, http.StatusCreated, map[string]int{"id": id})
 	return nil
 }

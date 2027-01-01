@@ -8,7 +8,10 @@ import (
 
 type contextKey string
 
-const userContextKey contextKey = "user"
+const (
+	userContextKey contextKey = "user"
+	requestInfoKey contextKey = "requestInfo"
+)
 
 func contextSetUser(ctx context.Context, user *data.User) context.Context {
 	return context.WithValue(ctx, userContextKey, user)
